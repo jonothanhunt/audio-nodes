@@ -1286,34 +1286,51 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         if (!relevant.length) return data;
 
         const modAccum = {};
-        // Track which keys come from a direct (non-LFO) source — those replace rather than add
-        const directSet = new Set();
+        const hasDirect = new Set();
+        const lfos = [];
+
         for (const m of relevant) {
             const srcNode = this._nodes.get(m.from);
             if (!srcNode) continue;
 
             if (srcNode.type === 'lfo') {
-                const v = this._lfoValues.get(m.from) || 0;
-                if (modAccum[m.targetParam] === undefined) modAccum[m.targetParam] = 0;
-                modAccum[m.targetParam] += v;
+                lfos.push(m);
             } else {
                 // Direct value node — use its raw value (preserving boolean)
                 const outKey = m.fromOutput && m.fromOutput !== 'param-out' && m.fromOutput !== 'output' ? m.fromOutput : 'value';
                 const raw = srcNode[outKey];
-                // If it's a boolean, keep it boolean (replaces directly)
                 if (typeof raw === 'boolean') {
                     modAccum[m.targetParam] = raw;
-                    directSet.add(m.targetParam);
+                    hasDirect.add(m.targetParam);
                 } else {
                     const v = Number(raw);
-                    if (modAccum[m.targetParam] === undefined) modAccum[m.targetParam] = 0;
-                    if (!directSet.has(m.targetParam)) modAccum[m.targetParam] += isFinite(v) ? v : 0;
+                    // Direct nodes OVERRIDE the baseline parameter value
+                    if (!hasDirect.has(m.targetParam)) {
+                        modAccum[m.targetParam] = isFinite(v) ? v : 0;
+                        hasDirect.add(m.targetParam);
+                    } else {
+                        // If multiple direct nodes target the same param, they sum together
+                        modAccum[m.targetParam] += isFinite(v) ? v : 0;
+                    }
                 }
+            }
+        }
+
+        // Apply LFOs
+        for (const m of lfos) {
+            const v = this._lfoValues.get(m.from) || 0;
+            if (modAccum[m.targetParam] === undefined) {
+                // Not overridden by direct nodes? Use base value.
+                modAccum[m.targetParam] = Number(data[m.targetParam]) || 0;
+            }
+            if (typeof modAccum[m.targetParam] === 'number') {
+                modAccum[m.targetParam] += v;
             }
         }
 
         if (Object.keys(modAccum).length) {
             const patched = { ...data, ...modAccum };
+            // Since modAccum now represents the TRUE absolute value computed by the engine, emit it for UI previews
             try { this.port.postMessage({ type: 'modPreview', nodeId, data: modAccum }); } catch { }
             return patched;
         }
