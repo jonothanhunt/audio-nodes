@@ -8,6 +8,7 @@ import {
     FakeOscillator,
     FakeReverb,
     FakeSynth,
+    FakeSampler,
     midiEdge,
     paramEdge,
     peak,
@@ -179,6 +180,140 @@ describe('Distortion node', () => {
 
         expect(FakeDistortion.instances[0].processCalls).toBeGreaterThan(0);
         expect(peak(left)).toBeGreaterThan(0);
+    });
+});
+
+describe('Sampler node', () => {
+    function samplerPatch() {
+        engine.setNode('midi', { type: 'midi-input' });
+        engine.setNode('smp', { type: 'sampler', gain: 0.8 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([midiEdge('midi', 'smp'), audioEdge('smp', 'spk')]);
+    }
+
+    it('receives note on/off over MIDI the same way a synth does', () => {
+        samplerPatch();
+        engine.port.send({ type: 'midi', sourceId: 'midi', events: [{ data: [0x90, 60, 100] }] });
+        engine.render();
+        expect(FakeSampler.instances[0].notesOn).toEqual([60]);
+
+        engine.port.send({ type: 'midi', sourceId: 'midi', events: [{ data: [0x80, 60, 0] }] });
+        engine.render();
+        expect(FakeSampler.instances[0].notesOff).toEqual([60]);
+    });
+
+    it('forwards ADSR, gain, loop and filter params to the DSP instance', () => {
+        engine.setNode('midi', { type: 'midi-input' });
+        engine.setNode('smp', {
+            type: 'sampler', attack: 0.01, decay: 0.2, sustain: 0.6, release: 0.3,
+            gain: 0.5, loop: true, cutoff: 3000, resonance: 0.4,
+        });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([midiEdge('midi', 'smp'), audioEdge('smp', 'spk')]);
+
+        engine.render();
+
+        const s = FakeSampler.instances[0];
+        expect(s.adsr).toEqual([0.01, 0.2, 0.6, 0.3]);
+        expect(s.gain).toBe(0.5);
+        expect(s.loop).toBe(true);
+        expect(s.filter).toEqual([3000, 0.4]);
+    });
+
+    it('loads zones via loadSamplerZones (clear_zones then add_zone per zone)', () => {
+        engine.setNode('smp', { type: 'sampler' });
+        const zoneA = new Float32Array([0.1, 0.2, 0.3]);
+        const zoneB = new Float32Array([0.4, 0.5]);
+        engine.port.send({
+            type: 'loadSamplerZones',
+            nodeId: 'smp',
+            zones: [
+                { pcm: zoneA, sampleRate: 44100, rootMidi: 60, lowMidi: 0, highMidi: 59 },
+                { pcm: zoneB, sampleRate: 48000, rootMidi: 72, lowMidi: 60, highMidi: 127 },
+            ],
+        });
+        engine.render();
+
+        const s = FakeSampler.instances[0];
+        expect(s.zones).toHaveLength(2);
+        expect(s.zones[0]).toMatchObject({ sampleRate: 44100, rootMidi: 60, lowMidi: 0, highMidi: 59 });
+        // Compare against the source typed array rather than double-precision literals —
+        // Float32Array storage rounds 0.1/0.2/0.3 to their nearest float32 representation.
+        expect(Array.from(s.zones[0].pcm)).toEqual(Array.from(zoneA));
+        expect(s.zones[1]).toMatchObject({ sampleRate: 48000, rootMidi: 72, lowMidi: 60, highMidi: 127 });
+    });
+
+    it('loading zones for one sampler does not touch another', () => {
+        engine.setNode('smpA', { type: 'sampler' });
+        engine.setNode('smpB', { type: 'sampler' });
+        engine.port.send({
+            type: 'loadSamplerZones',
+            nodeId: 'smpA',
+            zones: [{ pcm: new Float32Array([1]), sampleRate: 44100, rootMidi: 60, lowMidi: 0, highMidi: 127 }],
+        });
+        // smpB gets a real instance too (via an empty zone load) purely so this test can
+        // assert it stayed empty — an untouched node has no instance at all (lazy
+        // construction, same as every other node type), so there'd be nothing to assert on
+        // otherwise.
+        engine.port.send({ type: 'loadSamplerZones', nodeId: 'smpB', zones: [] });
+        engine.render();
+
+        const [a, b] = FakeSampler.instances;
+        expect(a.zones).toHaveLength(1);
+        expect(b.zones).toHaveLength(0);
+    });
+
+    it('schedules note events at their sample-accurate frame, same as the synth path', () => {
+        samplerPatch();
+        engine.renderBlocks(40); // settle the entry fade
+
+        engine.port.send({
+            type: 'midi',
+            sourceId: 'midi',
+            events: [{ data: [0x90, 60, 100], atFrame: 64 }],
+        });
+        engine.render();
+
+        const s = FakeSampler.instances[0];
+        expect(s.processCalls).toBeGreaterThan(1); // rendered in segments, not one call for the whole block
+        expect(s.notesOn).toEqual([60]);
+    });
+
+    it('applies staged events even when not wired to a speaker, without creating a stray SynthNode', () => {
+        engine.setNode('midi', { type: 'midi-input' });
+        engine.setNode('smp', { type: 'sampler' });
+        engine.setConnections([midiEdge('midi', 'smp')]); // no audio path onward
+
+        engine.port.send({ type: 'midi', sourceId: 'midi', events: [{ data: [0x90, 60, 100] }] });
+        engine.render();
+        engine.render();
+
+        expect(FakeSampler.instances[0].notesOn).toEqual([60]);
+        expect(FakeSynth.instances).toHaveLength(0); // the type-dispatch bug this guards against
+    });
+
+    it('sits in the render chain and produces audio like any other source', () => {
+        samplerPatch();
+        engine.port.send({ type: 'midi', sourceId: 'midi', events: [{ data: [0x90, 60, 100] }] });
+        engine.renderBlocks(40);
+        const { left } = engine.render();
+
+        expect(peak(left)).toBeGreaterThan(0);
+    });
+
+    it('keeps a removed sampler alive while is_active() reports it still sounding', () => {
+        samplerPatch();
+        engine.port.send({ type: 'midi', sourceId: 'midi', events: [{ data: [0x90, 60, 100] }] });
+        engine.renderBlocks(10);
+        expect(FakeSampler.instances[0].is_active()).toBe(true);
+
+        engine.removeNode('smp');
+        engine.renderBlocks(30);
+        expect(FakeSampler.instances[0].freed).toBe(false);
+
+        FakeSampler.instances[0].held.clear(); // playback finished
+        engine.renderBlocks(5);
+        expect(FakeSampler.instances[0].freed).toBe(true);
     });
 });
 

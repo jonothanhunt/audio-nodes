@@ -336,6 +336,127 @@ export class ReverbNode {
 }
 if (Symbol.dispose) ReverbNode.prototype[Symbol.dispose] = ReverbNode.prototype.free;
 
+export class SamplerNode {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        SamplerNodeFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_samplernode_free(ptr, 0);
+    }
+    /**
+     * Append one zone. The main thread calls `clear_zones` then `add_zone` once per zone
+     * whenever the sampler's loaded sample(s) change — infrequent enough (upload, preset
+     * load) that there's no need for an incremental diff API.
+     * @param {Float32Array} pcm
+     * @param {number} sample_rate
+     * @param {number} root_midi
+     * @param {number} low_midi
+     * @param {number} high_midi
+     */
+    add_zone(pcm, sample_rate, root_midi, low_midi, high_midi) {
+        const ptr0 = passArrayF32ToWasm0(pcm, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.samplernode_add_zone(this.__wbg_ptr, ptr0, len0, sample_rate, root_midi, low_midi, high_midi);
+    }
+    all_notes_off() {
+        wasm.samplernode_all_notes_off(this.__wbg_ptr);
+    }
+    /**
+     * Drop every loaded zone. Also force-silences every voice: a voice holding a
+     * `zone_index` into a zone list that's about to shrink out from under it would
+     * otherwise index out of bounds the next time `process` runs. This only happens at
+     * edit time (loading a new sample while something was still ringing) — a hard cut
+     * here is an acceptable trade for not risking a panic.
+     */
+    clear_zones() {
+        wasm.samplernode_clear_zones(this.__wbg_ptr);
+    }
+    /**
+     * @returns {boolean}
+     */
+    is_active() {
+        const ret = wasm.samplernode_is_active(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @param {number} sample_rate
+     */
+    constructor(sample_rate) {
+        const ret = wasm.samplernode_new(sample_rate);
+        this.__wbg_ptr = ret;
+        SamplerNodeFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {number} note
+     */
+    note_off(note) {
+        wasm.samplernode_note_off(this.__wbg_ptr, note);
+    }
+    /**
+     * @param {number} note
+     * @param {number} velocity
+     */
+    note_on(note, velocity) {
+        wasm.samplernode_note_on(this.__wbg_ptr, note, velocity);
+    }
+    /**
+     * @param {Float32Array} output
+     */
+    process(output) {
+        var ptr0 = passArrayF32ToWasm0(output, wasm.__wbindgen_malloc);
+        var len0 = WASM_VECTOR_LEN;
+        wasm.samplernode_process(this.__wbg_ptr, ptr0, len0, output);
+    }
+    /**
+     * @param {number} attack
+     * @param {number} decay
+     * @param {number} sustain
+     * @param {number} release
+     */
+    set_adsr(attack, decay, sustain, release) {
+        wasm.samplernode_set_adsr(this.__wbg_ptr, attack, decay, sustain, release);
+    }
+    /**
+     * @param {number} cutoff_hz
+     * @param {number} resonance
+     */
+    set_filter(cutoff_hz, resonance) {
+        wasm.samplernode_set_filter(this.__wbg_ptr, cutoff_hz, resonance);
+    }
+    /**
+     * @param {number} gain
+     */
+    set_gain(gain) {
+        wasm.samplernode_set_gain(this.__wbg_ptr, gain);
+    }
+    /**
+     * @param {boolean} enabled
+     */
+    set_loop(enabled) {
+        wasm.samplernode_set_loop(this.__wbg_ptr, enabled);
+    }
+    /**
+     * @param {number} max
+     */
+    set_max_voices(max) {
+        wasm.samplernode_set_max_voices(this.__wbg_ptr, max);
+    }
+    /**
+     * Present so the worklet's generic MIDI-dispatch code (shared with SynthNode via
+     * structural typing) can treat both instruments the same way.
+     * @param {boolean} _down
+     */
+    sustain_pedal(_down) {
+        wasm.samplernode_sustain_pedal(this.__wbg_ptr, _down);
+    }
+}
+if (Symbol.dispose) SamplerNode.prototype[Symbol.dispose] = SamplerNode.prototype.free;
+
 export class SynthNode {
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
@@ -490,6 +611,9 @@ const OscillatorNodeFinalization = (typeof FinalizationRegistry === 'undefined')
 const ReverbNodeFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_reverbnode_free(ptr, 1));
+const SamplerNodeFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_samplernode_free(ptr, 1));
 const SynthNodeFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_synthnode_free(ptr, 1));

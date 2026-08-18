@@ -212,6 +212,77 @@ export class FakeSynth {
     }
 }
 
+export interface FakeSamplerZone {
+    pcm: Float32Array;
+    sampleRate: number;
+    rootMidi: number;
+    lowMidi: number;
+    highMidi: number;
+}
+
+/** Sampler stand-in — same note-driven shape as FakeSynth, plus zone loading. */
+export class FakeSampler {
+    static instances: FakeSampler[] = [];
+    notesOn: number[] = [];
+    notesOff: number[] = [];
+    held = new Set<number>();
+    zones: FakeSamplerZone[] = [];
+    adsr: number[] | null = null;
+    gain = 0.8;
+    loop = false;
+    filter: [number, number] | null = null;
+    processCalls = 0;
+    freed = false;
+
+    constructor(public readonly sampleRate: number) {
+        FakeSampler.instances.push(this);
+    }
+
+    note_on(note: number, _velocity: number): void {
+        this.notesOn.push(note);
+        this.held.add(note);
+    }
+    note_off(note: number): void {
+        this.notesOff.push(note);
+        this.held.delete(note);
+    }
+    sustain_pedal(_down: boolean): void { }
+    all_notes_off(): void {
+        this.held.clear();
+    }
+    clear_zones(): void {
+        this.zones = [];
+        this.held.clear();
+    }
+    add_zone(pcm: Float32Array, sampleRate: number, rootMidi: number, lowMidi: number, highMidi: number): void {
+        this.zones.push({ pcm, sampleRate, rootMidi, lowMidi, highMidi });
+    }
+    set_adsr(a: number, d: number, s: number, r: number): void {
+        this.adsr = [a, d, s, r];
+    }
+    set_gain(g: number): void {
+        this.gain = g;
+    }
+    set_loop(enabled: boolean): void {
+        this.loop = enabled;
+    }
+    set_max_voices(_n: number): void { }
+    set_filter(cutoffHz: number, resonance: number): void {
+        this.filter = [cutoffHz, resonance];
+    }
+    is_active(): boolean {
+        return this.held.size > 0;
+    }
+    process(output: Float32Array): void {
+        this.processCalls++;
+        const v = this.held.size > 0 ? 1 : 0;
+        output.fill(v);
+    }
+    free(): void {
+        this.freed = true;
+    }
+}
+
 /** LFO stand-in returning a value the test controls. */
 export class FakeLfo {
     static nextValue = 0;
@@ -266,6 +337,7 @@ export function resetFakes(): void {
     FakeLfo.nextValue = 0;
     FakeGain.instances = [];
     FakeDistortion.instances = [];
+    FakeSampler.instances = [];
 }
 
 // ---------------------------------------------------------------------------
@@ -343,6 +415,7 @@ export async function createEngine(): Promise<Engine> {
         MidiTransposeNode: FakeTranspose,
         GainNode: FakeGain,
         DistortionNode: FakeDistortion,
+        SamplerNode: FakeSampler,
     };
     processor._ready = true;
     processor._loading = false;

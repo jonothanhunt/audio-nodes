@@ -144,17 +144,111 @@ The larger piece of this phase. Requirements gathered from the user:
   self-contained `.zip` (project.json + an assets folder with the actual audio), so a
   project can move to a different machine/browser with zero broken references.
 
-Planned shape (subject to what the research step below turns up):
-- [ ] Research pitch-detection algorithm choice and multi-sample zone conventions (task:
-      "Research: sample playback UX and pitch-detection/mapping approach")
-- [ ] Local asset store: IndexedDB-backed, content-addressed, with object URLs for playback;
-      drag-and-drop + file-picker upload UI
-- [ ] Sampler Rust node: one-shot/loop playback, pitched by resampling to the target MIDI
-      note relative to a root note, reusing the existing envelope/ADSR shape from SynthNode
-- [ ] Curated CC0 starter one-shots, fetched on demand rather than bundled into the app
-- [ ] Project export/import as `.zip` — `project.json` + `assets/*`, restoring assets into
-      the local store on import
+#### Research findings (done)
+
+- **Pitch detection: YIN**, not plain autocorrelation. YIN adds cumulative-mean
+  normalisation on top of autocorrelation specifically to kill the octave errors that
+  plague naive autocorrelation pitch trackers — the exact failure mode that would be most
+  annoying here (detecting a root note an octave off silently mis-pitches the whole
+  keyboard). Runs once per upload on the main thread, not real-time, so there's no
+  performance pressure pushing back towards the cheaper/worse option.
+- **Multi-zone mapping: filename note-name convention, not a full SFZ parser.** Checked
+  real SFZ instruments' actual sample layout (FreePats' CC0 Upright Piano KW, via GitHub)
+  and confirmed the convention: files named like `C4vL.flac`, `D#3vH.flac` — note name +
+  octave + velocity-layer suffix. SFZ itself is a much bigger surface (lokey/hikey/
+  pitch_keycenter opcodes, velocity layers, round robin, groups) than this needs for a
+  first pass. Plan: parse note names straight out of filenames when a folder/multi-file
+  drop is used (skip any trailing velocity-layer letter), auto-partition key ranges by
+  nearest-neighbour between detected root notes (the same default behaviour SFZ players
+  fall back to when lokey/hikey aren't hand-specified) — no SFZ opcode parsing at all.
+  Falls back to the pitch detector for any file whose name doesn't parse.
+- **Single-sample auto-scale (GarageBand Quick Sampler) is the primary path**, per the
+  user's explicit steer: drop one file → detect root → play pitched across the whole
+  keyboard via resampling. Multi-zone folder drop is the same data model (one zone
+  spanning the full range instead of many narrow ones), so it isn't a separate code path.
+- **Curated CC0 starter sounds — real, verified sources**, license text and file paths
+  confirmed directly rather than assumed:
+  - Kick/snare/hi-hat: [Boochi44/free-drum-samples](https://github.com/Boochi44/free-drum-samples)
+    (CC0-1.0, confirmed via the repo's LICENSE file)
+  - Piano note (root C4): [freepats/upright-piano-KW](https://github.com/freepats/upright-piano-KW)
+    (CC0-1.0)
+  - Ukulele note (root C4): [freepats/ukulele1](https://github.com/freepats/ukulele1) (CC0-1.0)
+
+  Fetched via `raw.githubusercontent.com`, which was verified to send
+  `access-control-allow-origin: *` on these files — fetchable directly from browser JS with
+  no proxy or server needed. One representative note per instrument is enough for a
+  "starter sound" (demonstrates the auto-scale feature); pulling a full 60+ file
+  multi-sample instrument on every use would be heavy for what a starter preset needs to
+  do.
+
+#### Design
+
+- **Asset store**: `core-audio/client/assets/AssetStore.ts`, IndexedDB-backed,
+  content-hash-addressed (so identical uploads dedupe automatically, and zip import can
+  match against what's already local). No external dependency — the project already
+  hand-rolls things like WAV encoding rather than pulling in a library for them.
+- **Rust `SamplerNode`**: holds `Vec<SampleZone>` (PCM + root note + key range each) and a
+  small voice pool, structurally mirroring `SynthNode`'s click-safe voice management
+  (Idle/Active/Stealing stages, fade-out steal, phase-reset only from genuine silence) —
+  same reasoning applies (retriggering/stealing must not click), just reading interpolated
+  PCM instead of ticking an oscillator. Reuses the ADSR envelope shape and the state-variable
+  filter from the synth for consistency. Linear interpolation for resampling (adequate
+  quality for a first pass; cubic/sinc would be a later upgrade, not blocking).
+- **PCM never lives in the worklet's `_nodes` map** (that channel is for small per-block
+  param data, not multi-MB audio) — it's sent once via a dedicated `loadSamplerZone`
+  message with a transferable `Float32Array`, decoded by the main thread via
+  `AudioContext.decodeAudioData`.
+- **Project portability**: sampler node data stores `zones: [{ assetId, rootMidi, lowMidi,
+  highMidi }]` — an asset *reference*, never raw bytes. `.zip` export walks every sampler
+  node, pulls the referenced bytes out of the asset store, and writes `project.json` +
+  `assets/<hash>.<ext>`. Import reverses it: extract, `putAsset` each file back into the
+  local store (same hash scheme, so re-importing into a browser that already has some of
+  the assets just dedupes), then the sampler nodes' `assetId` references are already
+  correct. Needs a zip library — hand-rolling DEFLATE is real complexity for something that
+  isn't this feature's value-add, so `fflate` (tiny, zero-dep, MIT) is worth adding as an
+  actual dependency here, unlike the playwright verification tooling.
+
+#### Build order
+- [x] Local asset store (`core-audio/client/assets/AssetStore.ts`) — IndexedDB,
+      content-addressed by SHA-256, so re-uploading (or re-importing via zip) the same
+      bytes dedupes rather than piling up
+- [x] TS YIN pitch detector (`core-audio/client/audio/PitchDetector.ts`) — 11 tests,
+      including octave-error resistance down to A1 and correctly rejecting noise/silence
+- [x] Filename note-name parser (`core-audio/client/audio/NoteNames.ts`) for multi-file
+      folder drops — 14 tests, verified against the real FreePats `C4vL.flac` convention
+- [x] Rust `SamplerNode` (`core-audio/wasm/src/nodes/sampler.rs`) — zones, voices
+      (Idle/Active/Stealing, mirroring the synth's click-safe pattern), linear-interpolated
+      resampling, ADSR envelope, filter reuse, loop/one-shot. 15 tests.
+- [x] Worklet wiring — instance map, `loadSamplerZones` message, `_renderSampler`. The
+      frame-accurate MIDI segment-splitting logic (B3) is now shared with Synth via
+      `_processNoteInstanceInSegments` and a `WasmNoteInstrument` structural interface,
+      rather than duplicated.
+- [x] UI (`src/components/nodes/SamplerNode.tsx`) — drag-drop + file picker, waveform
+      thumbnail (canvas peak overview), root-note override, multi-zone list, starter-sound
+      gallery, rehydration-on-load from the asset store
+- [x] Curated starter presets (`core-audio/client/assets/StarterSounds.ts`) — kick, snare,
+      hi-hat, piano, ukulele, every URL and license verified directly (see "Research
+      findings" above) rather than assumed
+- [ ] `.zip` project export/import (`fflate`), extending `SaveLoadPanel`/
+      `useProjectPersistence` — **in progress**
+
+A real bug was found and fixed while building this: `AudioManager.loadSamplerZones`
+transferred each zone's `pcm.buffer` straight to the worklet. Transferring hands the
+buffer's ownership to the receiver and detaches it on the sender's side — so the Sampler
+UI's own React state (holding the same `Float32Array`, for the waveform thumbnail) silently
+went to length 0 the instant the message posted, with no error anywhere. Fixed by copying
+before transfer; caught by a genuine regression test using Node's `worker_threads
+.MessageChannel`, which implements real Transferable detachment (verified) rather than a
+stub that would have missed it.
+
+Verified end-to-end in a browser against the compiled WASM, using a real CC0 sample
+(freepats/ukulele1, C4.flac) fetched, decoded, and loaded exactly the way the UI does it:
+root note (C4) measured 262.3 Hz (C4 is 261.63 Hz); an octave up measured 521.7 Hz —
+1.989x the root, i.e. correct pitch-doubling; retriggering the same note produced a
+sample-to-sample step of 0.044, in line with the waveform's own natural slope rather than a
+discontinuity. Tests: 129 vitest specs (up from 94), 70 Rust tests (up from 55).
 
 Deferred until the above lands: chorus/flanger/phaser, EQ/compressor, offline render, mod
 matrix, scale quantiser, clock node, SIMD exploration, standalone Filter/Mixer/Meter nodes,
-ADSR envelope-generator node, Delay (wants the stereo path from B4 first).
+ADSR envelope-generator node, Delay (wants the stereo path from B4 first), SFZ velocity
+layers / round robin.

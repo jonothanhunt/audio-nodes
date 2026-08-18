@@ -21,6 +21,7 @@ import OscillatorNode from "@/components/nodes/OscillatorNode";
 import ReverbNode from "@/components/nodes/ReverbNode";
 import GainNode from "@/components/nodes/GainNode";
 import DistortionNode from "@/components/nodes/DistortionNode";
+import SamplerNode from "@/components/nodes/SamplerNode";
 import SpeakerNode from "@/components/nodes/SpeakerNode";
 import SequencerNode from "@/components/nodes/SequencerNode";
 import ArpeggiatorNode from "@/components/nodes/ArpeggiatorNode";
@@ -61,6 +62,7 @@ const nodeTypes = {
     reverb: ReverbNode,
     gain: GainNode,
     distortion: DistortionNode,
+    sampler: SamplerNode,
     speaker: SpeakerNode,
     sequencer: SequencerNode,
     arpeggiator: ArpeggiatorNode,

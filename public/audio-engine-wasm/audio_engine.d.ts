@@ -70,6 +70,41 @@ export class ReverbNode {
     wet_mix: number;
 }
 
+export class SamplerNode {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Append one zone. The main thread calls `clear_zones` then `add_zone` once per zone
+     * whenever the sampler's loaded sample(s) change — infrequent enough (upload, preset
+     * load) that there's no need for an incremental diff API.
+     */
+    add_zone(pcm: Float32Array, sample_rate: number, root_midi: number, low_midi: number, high_midi: number): void;
+    all_notes_off(): void;
+    /**
+     * Drop every loaded zone. Also force-silences every voice: a voice holding a
+     * `zone_index` into a zone list that's about to shrink out from under it would
+     * otherwise index out of bounds the next time `process` runs. This only happens at
+     * edit time (loading a new sample while something was still ringing) — a hard cut
+     * here is an acceptable trade for not risking a panic.
+     */
+    clear_zones(): void;
+    is_active(): boolean;
+    constructor(sample_rate: number);
+    note_off(note: number): void;
+    note_on(note: number, velocity: number): void;
+    process(output: Float32Array): void;
+    set_adsr(attack: number, decay: number, sustain: number, release: number): void;
+    set_filter(cutoff_hz: number, resonance: number): void;
+    set_gain(gain: number): void;
+    set_loop(enabled: boolean): void;
+    set_max_voices(max: number): void;
+    /**
+     * Present so the worklet's generic MIDI-dispatch code (shared with SynthNode via
+     * structural typing) can treat both instruments the same way.
+     */
+    sustain_pedal(_down: boolean): void;
+}
+
 export class SynthNode {
     free(): void;
     [Symbol.dispose](): void;
@@ -131,6 +166,21 @@ export interface InitOutput {
     readonly reverbnode_wet_mix: (a: number) => number;
     readonly reverbnode_tail_peak: (a: number) => number;
     readonly reverbnode_process: (a: number, b: number, c: number, d: number, e: number, f: any) => void;
+    readonly __wbg_samplernode_free: (a: number, b: number) => void;
+    readonly samplernode_new: (a: number) => number;
+    readonly samplernode_clear_zones: (a: number) => void;
+    readonly samplernode_add_zone: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+    readonly samplernode_note_on: (a: number, b: number, c: number) => void;
+    readonly samplernode_note_off: (a: number, b: number) => void;
+    readonly samplernode_sustain_pedal: (a: number, b: number) => void;
+    readonly samplernode_all_notes_off: (a: number) => void;
+    readonly samplernode_set_adsr: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly samplernode_set_gain: (a: number, b: number) => void;
+    readonly samplernode_set_loop: (a: number, b: number) => void;
+    readonly samplernode_set_max_voices: (a: number, b: number) => void;
+    readonly samplernode_set_filter: (a: number, b: number, c: number) => void;
+    readonly samplernode_is_active: (a: number) => number;
+    readonly samplernode_process: (a: number, b: number, c: number, d: any) => void;
     readonly __wbg_synthnode_free: (a: number, b: number) => void;
     readonly synthnode_new: (a: number) => number;
     readonly synthnode_note_on: (a: number, b: number, c: number) => void;

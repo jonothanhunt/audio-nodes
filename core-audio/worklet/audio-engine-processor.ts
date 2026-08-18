@@ -97,7 +97,23 @@ type WorkletMessage =
     | { type: 'timebase'; perfNowMs: number; audioCurrentTimeSec: number }
     | { type: 'midi'; sourceId: string; events: MidiEvent[] }
     | { type: 'startCapture' }
-    | { type: 'stopCapture' };
+    | { type: 'stopCapture' }
+    | { type: 'loadSamplerZones'; nodeId: string; zones: SamplerZoneLoad[] };
+
+/**
+ * A decoded sample and its key mapping, sent from the main thread after
+ * `AudioContext.decodeAudioData` + (optionally) pitch detection. `pcm` arrives as a
+ * transferable `Float32Array` — see AssetStore/Sampler UI on the main-thread side — since
+ * this is a one-off multi-MB load, not something that belongs going through the small
+ * per-block `updateNode` param channel.
+ */
+interface SamplerZoneLoad {
+    pcm: Float32Array;
+    sampleRate: number;
+    rootMidi: number;
+    lowMidi: number;
+    highMidi: number;
+}
 
 // Cast globalThis for WASM bootstrap dynamic code evaluation
 const _global = globalThis as Record<string, unknown>;
@@ -287,6 +303,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     private _lfoInstances: Map<string, WasmLfoNode>;
     private _gainInstances: Map<string, WasmGainNode>;
     private _distortionInstances: Map<string, WasmDistortionNode>;
+    private _samplerInstances: Map<string, WasmSamplerNode>;
     private _lfoValues: Map<string, number>;
     private _paramConnections: ParamConnection[];
 
@@ -366,6 +383,7 @@ class EngineProcessor extends AudioWorkletProcessor {
         this._lfoInstances = new Map();
         this._gainInstances = new Map();
         this._distortionInstances = new Map();
+        this._samplerInstances = new Map();
         this._lfoValues = new Map();
         this._paramConnections = [];
 
@@ -508,6 +526,8 @@ if (typeof globalThis.TextDecoder === 'undefined') {
                 '\ntry { globalThis.GainNode = typeof GainNode !== "undefined" ? GainNode : globalThis.GainNode; } catch(_){}';
             code +=
                 '\ntry { globalThis.DistortionNode = typeof DistortionNode !== "undefined" ? DistortionNode : globalThis.DistortionNode; } catch(_){}';
+            code +=
+                '\ntry { globalThis.SamplerNode = typeof SamplerNode !== "undefined" ? SamplerNode : globalThis.SamplerNode; } catch(_){}';
             new Function(code)();
             if (typeof _global.__wbg_init_default !== "function") {
                 throw new Error(
@@ -527,6 +547,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
                 LfoNode: _global.LfoNode as WasmLfoNodeConstructor,
                 GainNode: _global.GainNode as WasmGainNodeConstructor,
                 DistortionNode: _global.DistortionNode as WasmDistortionNodeConstructor,
+                SamplerNode: _global.SamplerNode as WasmSamplerNodeConstructor,
             };
             if (typeof this._wasm.SynthNode !== "function") {
                 this.port.postMessage({
@@ -820,6 +841,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
                     this._lfoInstances,
                     this._gainInstances,
                     this._distortionInstances,
+                    this._samplerInstances,
                 ] as Array<Map<string, WasmFreeable>>) {
                     for (const inst of map.values()) {
                         try { inst.free?.(); } catch { }
@@ -871,6 +893,27 @@ if (typeof globalThis.TextDecoder === 'undefined') {
             case 'stopCapture': {
                 this._captureActive = false;
                 try { this.port.postMessage({ type: 'captureStopped' }); } catch { }
+                break;
+            }
+            case 'loadSamplerZones': {
+                const { nodeId, zones } = msg;
+                const sampler = this._getSamplerInstance(nodeId);
+                if (!sampler) break;
+                try {
+                    sampler.clear_zones();
+                    for (const z of zones ?? []) {
+                        if (!z || !z.pcm) continue;
+                        sampler.add_zone(
+                            z.pcm,
+                            Number(z.sampleRate) || sampleRate,
+                            Math.max(0, Math.min(127, z.rootMidi | 0)),
+                            Math.max(0, Math.min(127, z.lowMidi | 0)),
+                            Math.max(0, Math.min(127, z.highMidi | 0)),
+                        );
+                    }
+                } catch (err) {
+                    try { this.port.postMessage({ type: 'error', message: String(err) }); } catch { }
+                }
                 break;
             }
             default:
@@ -1144,7 +1187,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         }
     }
 
-    /** True while a node's internal state (reverb delay line, synth voices) still sounds. */
+    /** True while a node's internal state (reverb delay line, synth/sampler voices) still sounds. */
     _hasAudibleTail(nodeId: string): boolean {
         const reverb = this._reverbInstances.get(nodeId);
         if (reverb && typeof reverb.tail_peak === 'function') {
@@ -1156,6 +1199,12 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         if (synth && typeof synth.is_active === 'function') {
             try {
                 if (synth.is_active()) return true;
+            } catch { }
+        }
+        const sampler = this._samplerInstances.get(nodeId);
+        if (sampler && typeof sampler.is_active === 'function') {
+            try {
+                if (sampler.is_active()) return true;
             } catch { }
         }
         return false;
@@ -1170,6 +1219,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
             this._lfoInstances,
             this._gainInstances,
             this._distortionInstances,
+            this._samplerInstances,
         ] as Array<Map<string, WasmFreeable>>) {
             const inst = map.get(nodeId);
             if (inst) {
@@ -1513,11 +1563,14 @@ if (typeof globalThis.TextDecoder === 'undefined') {
                 if (!queue || queue.length === 0) continue;
                 const nodeData = this._nodes.get(nodeId);
                 if (!nodeData) continue;
-                if (nodeData.type === "synth") {
+                if (nodeData.type === "synth" || nodeData.type === "sampler") {
                     // Stage the events against their sample offset within this block rather
                     // than applying them all at the block boundary. `_resolveEventFrame` was
                     // already being computed and then thrown away, which quantised every note
-                    // to 128 samples (2.9 ms at 44.1 kHz) with a per-event error.
+                    // to 128 samples (2.9 ms at 44.1 kHz) with a per-event error. Sampler
+                    // shares this path with Synth: both expose the same note_on/note_off/
+                    // sustain_pedal/all_notes_off shape (see _applySynthEvent), so the same
+                    // frame-accurate scheduling applies to both without duplication.
                     const events = queue.splice(0, queue.length);
                     let pending = this._pendingSynthEvents.get(nodeId);
                     if (!pending) {
@@ -1563,16 +1616,19 @@ if (typeof globalThis.TextDecoder === 'undefined') {
 
             this._processGraph(outL, outR);
 
-            // A synth that is not wired to a speaker never renders, so its staged events would
-            // otherwise pile up. Apply them anyway rather than dropping them: keeping the
-            // note state coherent means a key held while you patch the synth in starts
-            // sounding as soon as it is connected (faded in, so it still does not click).
+            // A synth/sampler that is not wired to a speaker never renders, so its staged
+            // events would otherwise pile up. Apply them anyway rather than dropping them:
+            // keeping the note state coherent means a key held while you patch the
+            // instrument in starts sounding as soon as it is connected (faded in, so it
+            // still does not click).
             if (this._pendingSynthEvents.size) {
                 for (const [nodeId, pending] of this._pendingSynthEvents.entries()) {
                     if (!pending.length) continue;
-                    const synth = this._getSynthInstance(nodeId);
-                    if (synth) {
-                        for (const ev of pending) this._applySynthEvent(synth, ev.data);
+                    const kind = this._nodes.get(nodeId)?.type;
+                    const instance: WasmNoteInstrument | null =
+                        kind === 'sampler' ? this._getSamplerInstance(nodeId) : this._getSynthInstance(nodeId);
+                    if (instance) {
+                        for (const ev of pending) this._applySynthEvent(instance, ev.data);
                     }
                     pending.length = 0;
                 }
@@ -1741,6 +1797,17 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         return inst;
     }
 
+    _getSamplerInstance(nodeId: string): WasmSamplerNode | null {
+        let inst = this._samplerInstances.get(nodeId);
+        if (!inst) {
+            const Ctor = this._wasm && this._wasm.SamplerNode;
+            if (typeof Ctor !== 'function') return null;
+            inst = new Ctor(sampleRate);
+            this._samplerInstances.set(nodeId, inst);
+        }
+        return inst;
+    }
+
     _getSynthInstance(nodeId: string): WasmSynthNode | null {
         let inst = this._synthInstances.get(nodeId);
         if (!inst) {
@@ -1781,7 +1848,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
     }
 
     /** Apply one MIDI message to a synth instance. */
-    _applySynthEvent(synth: WasmSynthNode, data: number[]): void {
+    _applySynthEvent(synth: WasmNoteInstrument, data: number[]): void {
         const [status, d1, d2] = data;
         const cmd = status & 0xf0;
         try {
@@ -2170,6 +2237,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         if (
             type !== 'oscillator' &&
             type !== 'synth' &&
+            type !== 'sampler' &&
             type !== 'reverb' &&
             type !== 'gain' &&
             type !== 'distortion'
@@ -2189,6 +2257,9 @@ if (typeof globalThis.TextDecoder === 'undefined') {
                 break;
             case 'synth':
                 this._renderSynth(nodeId, modded, outL, outR);
+                break;
+            case 'sampler':
+                this._renderSampler(nodeId, modded, outL, outR);
                 break;
             case 'reverb':
                 this._renderReverb(nodeId, modded, outL, outR, depth);
@@ -2301,31 +2372,73 @@ if (typeof globalThis.TextDecoder === 'undefined') {
                 );
             }
 
-            // Render in segments split at each event's frame, so a note lands on the sample
-            // it was scheduled for instead of at the next block boundary.
-            const pending = this._pendingSynthEvents.get(nodeId);
-            if (!pending || !pending.length) {
-                synth.process(outL);
-                outR.set(outL);
-                return;
+            this._processNoteInstanceInSegments(synth, nodeId, outL);
+            outR.set(outL);
+        } catch {
+            /* ignore per-block errors */
+        }
+    }
+
+    /**
+     * Render `outL` from a note-driven instrument (Synth or Sampler), splitting at each
+     * pending MIDI event's scheduled frame so a note lands on the sample it was scheduled
+     * for instead of at the next block boundary. Both instrument kinds stage events through
+     * the same `_pendingSynthEvents` map (see the MIDI drain loop in `process()`) and expose
+     * the same note_on/note_off/sustain_pedal/all_notes_off shape, so this one method
+     * renders either.
+     */
+    _processNoteInstanceInSegments(instance: WasmNoteInstrument, nodeId: string, outL: Float32Array): void {
+        const pending = this._pendingSynthEvents.get(nodeId);
+        if (!pending || !pending.length) {
+            instance.process(outL);
+            return;
+        }
+
+        let cursor = 0;
+        let index = 0;
+        while (index < pending.length) {
+            const frame = Math.max(cursor, Math.min(outL.length, pending[index].frame));
+            if (frame > cursor) {
+                instance.process(outL.subarray(cursor, frame));
+                cursor = frame;
+            }
+            // Apply every event landing on this frame before rendering onward.
+            while (index < pending.length && pending[index].frame <= cursor) {
+                this._applySynthEvent(instance, pending[index].data);
+                index++;
+            }
+        }
+        if (cursor < outL.length) instance.process(outL.subarray(cursor));
+        pending.length = 0;
+    }
+
+    _renderSampler(nodeId: string, modded: NodeData, outL: Float32Array, outR: Float32Array): void {
+        const sampler = this._getSamplerInstance(nodeId);
+        if (!sampler) return;
+        try {
+            if (
+                typeof modded.attack === 'number' ||
+                typeof modded.decay === 'number' ||
+                typeof modded.sustain === 'number' ||
+                typeof modded.release === 'number'
+            ) {
+                sampler.set_adsr?.(
+                    typeof modded.attack === 'number' ? modded.attack : 0.001,
+                    typeof modded.decay === 'number' ? modded.decay : 0.05,
+                    typeof modded.sustain === 'number' ? modded.sustain : 1,
+                    typeof modded.release === 'number' ? modded.release : 0.05,
+                );
+            }
+            if (typeof modded.gain === 'number') sampler.set_gain?.(modded.gain);
+            if (typeof modded.loop === 'boolean') sampler.set_loop?.(modded.loop);
+            if (typeof modded.cutoff === 'number' || typeof modded.resonance === 'number') {
+                sampler.set_filter?.(
+                    typeof modded.cutoff === 'number' ? modded.cutoff : 20000,
+                    typeof modded.resonance === 'number' ? modded.resonance : 0,
+                );
             }
 
-            let cursor = 0;
-            let index = 0;
-            while (index < pending.length) {
-                const frame = Math.max(cursor, Math.min(outL.length, pending[index].frame));
-                if (frame > cursor) {
-                    synth.process(outL.subarray(cursor, frame));
-                    cursor = frame;
-                }
-                // Apply every event landing on this frame before rendering onward.
-                while (index < pending.length && pending[index].frame <= cursor) {
-                    this._applySynthEvent(synth, pending[index].data);
-                    index++;
-                }
-            }
-            if (cursor < outL.length) synth.process(outL.subarray(cursor));
-            pending.length = 0;
+            this._processNoteInstanceInSegments(sampler, nodeId, outL);
             outR.set(outL);
         } catch {
             /* ignore per-block errors */

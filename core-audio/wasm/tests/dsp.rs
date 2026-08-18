@@ -888,3 +888,291 @@ mod distortion {
         assert!(peak(&out) < 1e-6, "peak {}", peak(&out));
     }
 }
+
+// ---------------------------------------------------------------------------
+// SamplerNode
+// ---------------------------------------------------------------------------
+
+mod sampler {
+    use super::*;
+    use audio_engine::nodes::SamplerNode;
+
+    fn constant_pcm(value: f32, len: usize) -> Vec<f32> {
+        vec![value; len]
+    }
+
+    fn sampler() -> SamplerNode {
+        let mut s = SamplerNode::new(SR);
+        s.set_adsr(0.001, 0.02, 1.0, 0.02);
+        s.set_gain(1.0);
+        s
+    }
+
+    fn render_sampler(node: &mut SamplerNode, blocks: usize) -> Vec<f32> {
+        let mut all = Vec::with_capacity(blocks * BLOCK);
+        let mut buf = vec![0.0f32; BLOCK];
+        for _ in 0..blocks {
+            buf.iter_mut().for_each(|s| *s = 0.0);
+            node.process(&mut buf);
+            all.extend_from_slice(&buf);
+        }
+        all
+    }
+
+    /// One zone, root C4 (60), spanning the whole keyboard — the GarageBand
+    /// Quick-Sampler-style single-upload case.
+    fn load_full_range_zone(s: &mut SamplerNode, pcm: &[f32], sample_rate: f32, root: u8) {
+        s.clear_zones();
+        s.add_zone(pcm, sample_rate, root, 0, 127);
+    }
+
+    #[test]
+    fn is_silent_before_any_note() {
+        let mut s = sampler();
+        load_full_range_zone(&mut s, &constant_pcm(1.0, SR as usize), SR, 60);
+        let out = render_sampler(&mut s, 4);
+        assert_eq!(peak(&out), 0.0);
+        assert!(!s.is_active());
+    }
+
+    #[test]
+    fn a_note_with_no_loaded_zone_does_nothing() {
+        let mut s = sampler(); // no zones loaded at all
+        s.note_on(60, 127);
+        let out = render_sampler(&mut s, 4);
+        assert_eq!(peak(&out), 0.0);
+        assert!(!s.is_active());
+    }
+
+    #[test]
+    fn a_note_outside_every_zones_range_does_nothing() {
+        let mut s = sampler();
+        s.clear_zones();
+        s.add_zone(&constant_pcm(1.0, 1000), SR, 60, 60, 60); // only note 60 is covered
+        s.note_on(61, 127);
+        let out = render_sampler(&mut s, 4);
+        assert_eq!(peak(&out), 0.0);
+    }
+
+    #[test]
+    fn playing_the_root_note_reproduces_the_sample_at_its_recorded_pitch() {
+        // Root note + zone sample rate == engine sample rate means playback_rate == 1, so
+        // the sample should be consumed exactly one source sample per output sample. Using
+        // a small source level keeps this test clear of soft_clip's knee (see the
+        // soft_clipping tests — it's near-identity below ~1/3) so the plateau check isn't
+        // also asserting on the saturation curve, which isn't what this test is about.
+        let len = 2000usize;
+        let level = 0.2f32;
+        let mut s = sampler();
+        s.set_adsr(0.0001, 0.0001, 1.0, 0.0001); // negligible envelope shaping
+        load_full_range_zone(&mut s, &constant_pcm(level, len), SR, 60);
+        s.note_on(60, 127);
+        let out = render_sampler(&mut s, (len / BLOCK) + 2);
+
+        // Once the (near-instant) attack has settled, the output should sit at the source
+        // level until the sample runs out.
+        let mid = &out[100..len - 100];
+        assert!(
+            mid.iter().all(|s| (s - level).abs() < 0.02),
+            "expected a steady {level} plateau, got a range of {:?}..{:?}",
+            mid.iter().cloned().fold(f32::INFINITY, f32::min),
+            mid.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+        );
+    }
+
+    #[test]
+    fn a_one_shot_note_finishes_and_reclaims_its_voice_even_while_still_held() {
+        let len = 500usize;
+        let mut s = sampler();
+        load_full_range_zone(&mut s, &constant_pcm(1.0, len), SR, 60);
+        s.note_on(60, 127); // never released — held for the whole test
+        render_sampler(&mut s, (len / BLOCK) + 20); // comfortably past the sample's length
+        assert!(!s.is_active(), "one-shot voice should be reclaimed once its audio runs out");
+    }
+
+    #[test]
+    fn looping_keeps_playing_well_past_the_samples_natural_length() {
+        let len = 200usize;
+        let mut s = sampler();
+        s.set_loop(true);
+        load_full_range_zone(&mut s, &constant_pcm(0.5, len), SR, 60);
+        s.note_on(60, 127);
+        // Render far more samples than the source contains; a looping voice should still be
+        // sounding, and a one-shot (previous test) would not be.
+        let out = render_sampler(&mut s, (len * 5 / BLOCK) + 2);
+        assert!(s.is_active());
+        assert!(peak(&out[out.len() - 100..]) > 0.3, "expected the loop to still be audible near the end");
+    }
+
+    #[test]
+    fn an_octave_above_root_plays_back_at_roughly_twice_the_rate() {
+        let len = 4000usize;
+        let mut s = sampler();
+        s.set_adsr(0.0001, 0.0001, 1.0, 0.0001);
+        load_full_range_zone(&mut s, &constant_pcm(1.0, len), SR, 60);
+        s.note_on(72, 127); // one octave above root
+        render_sampler(&mut s, 40);
+        // At 2x speed the ~4000-sample source is consumed in ~2000 output samples; well
+        // before rendering `len` samples' worth of blocks the one-shot should already be done.
+        assert!(!s.is_active(), "octave-up playback should finish well before the source's own duration");
+    }
+
+    #[test]
+    fn a_different_zone_sample_rate_is_compensated_for_at_the_root_note() {
+        // A zone recorded at half the engine's sample rate should, at its root note, take
+        // roughly twice as many *engine* samples to play through as its raw length in
+        // *source* samples — the resampling has to account for the rate mismatch even with
+        // zero pitch shift.
+        let source_len = 1000usize;
+        let mut s = sampler();
+        load_full_range_zone(&mut s, &constant_pcm(1.0, source_len), SR / 2.0, 60);
+        s.note_on(60, 127);
+        render_sampler(&mut s, (source_len / BLOCK) + 2); // one source-length's worth of engine blocks: not enough yet
+        assert!(s.is_active(), "half-rate zone should not have finished after only one source-length of engine time");
+
+        render_sampler(&mut s, (source_len * 2 / BLOCK) + 5); // now comfortably past 2x
+        assert!(!s.is_active());
+    }
+
+    #[test]
+    fn multi_zone_note_on_uses_the_zone_that_covers_the_played_note() {
+        let mut s = sampler();
+        s.clear_zones();
+        s.add_zone(&constant_pcm(0.2, 1000), SR, 48, 0, 59); // zone 0: low half
+        s.add_zone(&constant_pcm(0.8, 1000), SR, 72, 60, 127); // zone 1: high half
+
+        s.note_on(50, 127); // falls in zone 0
+        let low = render_sampler(&mut s, 5);
+        assert!(
+            peak(&low[50..]) < 0.5,
+            "note 50 should have played the quiet (0.2) zone, peak was {}",
+            peak(&low[50..])
+        );
+
+        let mut s2 = sampler();
+        s2.clear_zones();
+        s2.add_zone(&constant_pcm(0.2, 1000), SR, 48, 0, 59);
+        s2.add_zone(&constant_pcm(0.8, 1000), SR, 72, 60, 127);
+        s2.note_on(70, 127); // falls in zone 1
+        let high = render_sampler(&mut s2, 5);
+        assert!(
+            peak(&high[50..]) > 0.5,
+            "note 70 should have played the loud (0.8) zone, peak was {}",
+            peak(&high[50..])
+        );
+    }
+
+    #[test]
+    fn retriggering_the_same_note_does_not_click() {
+        let mut s = sampler();
+        load_full_range_zone(&mut s, &constant_pcm(0.8, SR as usize), SR, 60);
+        s.note_on(60, 127);
+        render_sampler(&mut s, 20); // let it settle into steady playback
+
+        s.note_on(60, 127); // retrigger while still sounding
+        let after = render_sampler(&mut s, 1);
+        assert!(
+            max_step(&after) < 0.1,
+            "retrigger produced a step of {}",
+            max_step(&after)
+        );
+    }
+
+    #[test]
+    fn voice_stealing_fades_rather_than_cutting() {
+        let mut s = sampler();
+        s.set_max_voices(1);
+        s.clear_zones();
+        s.add_zone(&constant_pcm(0.8, SR as usize), SR, 60, 0, 127);
+        s.note_on(60, 127);
+        render_sampler(&mut s, 20);
+
+        s.note_on(64, 127); // different note, but only one voice exists — must steal
+        let after = render_sampler(&mut s, 4);
+        assert!(
+            max_step(&after) < 0.1,
+            "voice steal produced a step of {}",
+            max_step(&after)
+        );
+        // The stolen voice should end up playing the new note.
+        assert!(s.is_active());
+    }
+
+    #[test]
+    fn clearing_zones_mid_playback_silences_without_panicking() {
+        let mut s = sampler();
+        load_full_range_zone(&mut s, &constant_pcm(1.0, SR as usize), SR, 60);
+        s.note_on(60, 127);
+        render_sampler(&mut s, 5);
+        assert!(s.is_active());
+
+        s.clear_zones(); // must not panic even though a voice is mid-playback
+        // Voice state is silenced immediately; the post-filter output isn't required to hit
+        // exactly zero on the very next sample, since the filter's own internal state still
+        // has energy in it and will ring down over a few samples rather than snap to
+        // silence — the same physically-correct behaviour as the reverb's tail (A3/B2).
+        assert!(!s.is_active());
+        let settle = render_sampler(&mut s, 40);
+        assert!(
+            peak(&settle[settle.len() - BLOCK..]) < 1e-4,
+            "filter should have rung down to silence well within 40 blocks"
+        );
+    }
+
+    #[test]
+    fn a_low_cutoff_reduces_output_energy() {
+        let len = SR as usize;
+        // A broadband-ish signal (alternating +1/-1, i.e. a square-ish wave at Nyquist/2)
+        // gives the filter something with high-frequency content to actually remove.
+        let pcm: Vec<f32> = (0..len).map(|i| if i % 4 < 2 { 1.0 } else { -1.0 }).collect();
+
+        let mut open = sampler();
+        open.set_filter(20000.0, 0.0);
+        load_full_range_zone(&mut open, &pcm, SR, 60);
+        open.note_on(60, 127);
+        let open_out = render_sampler(&mut open, 30);
+
+        let mut closed = sampler();
+        closed.set_filter(200.0, 0.0);
+        load_full_range_zone(&mut closed, &pcm, SR, 60);
+        closed.note_on(60, 127);
+        let closed_out = render_sampler(&mut closed, 30);
+
+        let rms = |b: &[f32]| (b.iter().map(|s| s * s).sum::<f32>() / b.len() as f32).sqrt();
+        assert!(
+            rms(&closed_out) < rms(&open_out) * 0.5,
+            "closed filter ({}) should be quieter than open ({})",
+            rms(&closed_out),
+            rms(&open_out)
+        );
+    }
+
+    #[test]
+    fn output_stays_finite_across_pitch_shifts_and_filter_settings() {
+        let mut s = sampler();
+        s.set_filter(500.0, 0.95);
+        load_full_range_zone(&mut s, &constant_pcm(1.0, 2000), SR, 60);
+        for note in [20u8, 60, 100, 127] {
+            s.note_on(note, 127);
+        }
+        let out = render_sampler(&mut s, 40);
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn linear_interpolation_reads_between_samples_for_a_pitched_up_note() {
+        // A simple ramp makes the interpolated read value predictable: reading at a
+        // fractional index between two known ramp values should land between them.
+        let ramp: Vec<f32> = (0..100).map(|i| i as f32 / 100.0).collect();
+        let mut s = sampler();
+        s.set_adsr(0.0001, 0.0001, 1.0, 1.0); // instant attack, long release so it doesn't finish
+        load_full_range_zone(&mut s, &ramp, SR, 60);
+        s.note_on(61, 127); // one semitone up: playback_rate slightly > 1, guarantees fractional reads
+        let out = render_sampler(&mut s, 1);
+        // The ramp is monotonically increasing, so a faster-than-1x read of it should be
+        // too (each output sample corresponds to a source position at least as far along).
+        for w in out[5..40].windows(2) {
+            assert!(w[1] + 1e-6 >= w[0], "expected a monotonic ramp readout, got {} then {}", w[0], w[1]);
+        }
+    }
+}

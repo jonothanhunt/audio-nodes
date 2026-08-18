@@ -226,6 +226,34 @@ export class AudioManager {
     panic() { this.transport.panic(); }
     sendMIDI(s: string, e: Array<{ data: [number, number, number]; atFrame?: number; atTimeMs?: number }>) { this.transport.sendMIDI(s, e); }
 
+    // --- Sampler API ---
+    /**
+     * Send decoded sample zones straight to the worklet. Bypasses GraphSync/updateNode
+     * deliberately: that channel dedupes and diffs small per-block param payloads, and PCM
+     * here can be multi-megabyte — sent once on load, not something to compare against a
+     * previous snapshot.
+     *
+     * Sends a *copy* of each zone's PCM as the transferable, not `z.pcm.buffer` itself.
+     * Transferring hands the buffer's ownership to the worklet and detaches it on this side
+     * — the caller's `Float32Array` would silently become length 0 the instant this posts,
+     * which broke the Sampler's waveform thumbnail (React state held the same array the UI
+     * was reading from). One extra typed-array copy here is cheap and keeps the caller's
+     * data intact; the alternative — not using Transferable at all — would cost the same
+     * copy anyway inside postMessage's structured-clone algorithm, just without a name for
+     * it.
+     */
+    loadSamplerZones(
+        nodeId: string,
+        zones: Array<{ pcm: Float32Array; sampleRate: number; rootMidi: number; lowMidi: number; highMidi: number }>,
+    ) {
+        if (!this.audioWorklet) return;
+        try {
+            const outgoing = zones.map((z) => ({ ...z, pcm: new Float32Array(z.pcm) }));
+            const transfer = outgoing.map((z) => z.pcm.buffer);
+            this.audioWorklet.port.postMessage({ type: "loadSamplerZones", nodeId, zones: outgoing }, transfer);
+        } catch { }
+    }
+
     // --- Recording API ---
     startRecording(onStop?: (blob: Blob, dur: number) => void): boolean {
         if (!this.audioContext || !this.audioWorklet) return false;

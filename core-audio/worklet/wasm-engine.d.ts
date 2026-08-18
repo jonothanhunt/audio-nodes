@@ -10,6 +10,21 @@ interface WasmFreeable {
     free?(): void;
 }
 
+/**
+ * Shared shape for anything that responds to MIDI note events — currently SynthNode and
+ * SamplerNode. Lets the worklet's MIDI dispatch and frame-accurate segment rendering
+ * (_applySynthEvent, _processNoteInstanceInSegments) work on either without duplicating that
+ * logic per instrument.
+ */
+interface WasmNoteInstrument extends WasmFreeable {
+    note_on(note: number, velocity: number): void;
+    note_off(note: number): void;
+    all_notes_off?(): void;
+    sustain_pedal(down: boolean): void;
+    is_active?(): boolean;
+    process(output: Float32Array): void;
+}
+
 // ---------------------------------------------------------------------------
 // OscillatorNode
 // ---------------------------------------------------------------------------
@@ -42,11 +57,7 @@ interface WasmReverbNodeConstructor {
 // ---------------------------------------------------------------------------
 // SynthNode
 // ---------------------------------------------------------------------------
-interface WasmSynthNode extends WasmFreeable {
-    note_on(note: number, velocity: number): void;
-    note_off(note: number): void;
-    all_notes_off?(): void;
-    sustain_pedal(down: boolean): void;
+interface WasmSynthNode extends WasmNoteInstrument {
     set_waveform(waveform: number): void;
     set_adsr(attack: number, decay: number, sustain: number, release: number): void;
     set_glide(timeMs: number): void;
@@ -54,9 +65,6 @@ interface WasmSynthNode extends WasmFreeable {
     set_max_voices(max: number): void;
     /** cutoffHz: lowpass corner; resonance: 0..1 (mapped internally to Q). */
     set_filter?(cutoffHz: number, resonance: number): void;
-    /** True while any voice is still sounding — lets the worklet wait out a release. */
-    is_active?(): boolean;
-    process(output: Float32Array): void;
 }
 
 interface WasmSynthNodeConstructor {
@@ -73,6 +81,25 @@ interface WasmLfoNode extends WasmFreeable {
 
 interface WasmLfoNodeConstructor {
     new(sampleRate: number): WasmLfoNode;
+}
+
+// ---------------------------------------------------------------------------
+// SamplerNode
+// ---------------------------------------------------------------------------
+interface WasmSamplerNode extends WasmNoteInstrument {
+    /** Drops every loaded zone and force-silences all voices. */
+    clear_zones(): void;
+    /** Appends one zone. Call clear_zones() first when replacing the full set. */
+    add_zone(pcm: Float32Array, sampleRate: number, rootMidi: number, lowMidi: number, highMidi: number): void;
+    set_adsr(attack: number, decay: number, sustain: number, release: number): void;
+    set_gain(gain: number): void;
+    set_loop(enabled: boolean): void;
+    set_max_voices(max: number): void;
+    set_filter?(cutoffHz: number, resonance: number): void;
+}
+
+interface WasmSamplerNodeConstructor {
+    new(sampleRate: number): WasmSamplerNode;
 }
 
 // ---------------------------------------------------------------------------
@@ -123,4 +150,5 @@ interface WasmEngineModule {
     LfoNode: WasmLfoNodeConstructor;
     GainNode: WasmGainNodeConstructor;
     DistortionNode: WasmDistortionNodeConstructor;
+    SamplerNode: WasmSamplerNodeConstructor;
 }

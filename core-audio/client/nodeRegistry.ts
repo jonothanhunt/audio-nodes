@@ -1,4 +1,4 @@
-import { Waves, Sparkles, Speaker, Music, ToggleLeft, Hash, Type, List, Camera, Cpu, StickyNote, Divide, FoldVertical, Expand, Split, SlidersHorizontal, Zap } from "lucide-react";
+import { Waves, Sparkles, Speaker, Music, ToggleLeft, Hash, Type, List, Camera, Cpu, StickyNote, Divide, FoldVertical, Expand, Split, SlidersHorizontal, Zap, AudioWaveform } from "lucide-react";
 
 export type NodeCategoryName = "Synthesis" | "Effects" | "Sequencing" | "Utility" | "Value" | "Logic";
 
@@ -27,6 +27,7 @@ export const NODE_CATEGORIES: CategoryEntry[] = [
         nodes: [
             { type: "oscillator", name: "Oscillator", description: "Basic waveform generator", tag: "synthesis", icon: Waves },
             { type: "synth", name: "Synth", description: "Poly synth (MIDI in → audio out)", tag: "synthesis", icon: Waves },
+            { type: "sampler", name: "Sampler", description: "Play back audio pitched by MIDI note", tag: "synthesis", icon: AudioWaveform },
         ],
     },
     {

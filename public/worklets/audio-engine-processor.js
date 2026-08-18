@@ -94,6 +94,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     this._lfoInstances = /* @__PURE__ */ new Map();
     this._gainInstances = /* @__PURE__ */ new Map();
     this._distortionInstances = /* @__PURE__ */ new Map();
+    this._samplerInstances = /* @__PURE__ */ new Map();
     this._lfoValues = /* @__PURE__ */ new Map();
     this._paramConnections = [];
     this._midiQueues = /* @__PURE__ */ new Map();
@@ -211,6 +212,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
       code += '\ntry { globalThis.LfoNode = typeof LfoNode !== "undefined" ? LfoNode : globalThis.LfoNode; } catch(_){}';
       code += '\ntry { globalThis.GainNode = typeof GainNode !== "undefined" ? GainNode : globalThis.GainNode; } catch(_){}';
       code += '\ntry { globalThis.DistortionNode = typeof DistortionNode !== "undefined" ? DistortionNode : globalThis.DistortionNode; } catch(_){}';
+      code += '\ntry { globalThis.SamplerNode = typeof SamplerNode !== "undefined" ? SamplerNode : globalThis.SamplerNode; } catch(_){}';
       new Function(code)();
       if (typeof _global.__wbg_init_default !== "function") {
         throw new Error(
@@ -227,7 +229,8 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         MidiTransposeNode: _global.MidiTransposeNode,
         LfoNode: _global.LfoNode,
         GainNode: _global.GainNode,
-        DistortionNode: _global.DistortionNode
+        DistortionNode: _global.DistortionNode,
+        SamplerNode: _global.SamplerNode
       };
       if (typeof this._wasm.SynthNode !== "function") {
         this.port.postMessage({
@@ -499,7 +502,8 @@ if (typeof globalThis.TextDecoder === 'undefined') {
           this._transposeInstances,
           this._lfoInstances,
           this._gainInstances,
-          this._distortionInstances
+          this._distortionInstances,
+          this._samplerInstances
         ]) {
           for (const inst of map.values()) {
             try {
@@ -556,6 +560,30 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         try {
           this.port.postMessage({ type: "captureStopped" });
         } catch {
+        }
+        break;
+      }
+      case "loadSamplerZones": {
+        const { nodeId, zones } = msg;
+        const sampler = this._getSamplerInstance(nodeId);
+        if (!sampler) break;
+        try {
+          sampler.clear_zones();
+          for (const z of zones ?? []) {
+            if (!z || !z.pcm) continue;
+            sampler.add_zone(
+              z.pcm,
+              Number(z.sampleRate) || sampleRate,
+              Math.max(0, Math.min(127, z.rootMidi | 0)),
+              Math.max(0, Math.min(127, z.lowMidi | 0)),
+              Math.max(0, Math.min(127, z.highMidi | 0))
+            );
+          }
+        } catch (err) {
+          try {
+            this.port.postMessage({ type: "error", message: String(err) });
+          } catch {
+          }
         }
         break;
       }
@@ -785,7 +813,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
       this._planDirty = true;
     }
   }
-  /** True while a node's internal state (reverb delay line, synth voices) still sounds. */
+  /** True while a node's internal state (reverb delay line, synth/sampler voices) still sounds. */
   _hasAudibleTail(nodeId) {
     const reverb = this._reverbInstances.get(nodeId);
     if (reverb && typeof reverb.tail_peak === "function") {
@@ -801,6 +829,13 @@ if (typeof globalThis.TextDecoder === 'undefined') {
       } catch {
       }
     }
+    const sampler = this._samplerInstances.get(nodeId);
+    if (sampler && typeof sampler.is_active === "function") {
+      try {
+        if (sampler.is_active()) return true;
+      } catch {
+      }
+    }
     return false;
   }
   _freeNodeInstances(nodeId) {
@@ -811,7 +846,8 @@ if (typeof globalThis.TextDecoder === 'undefined') {
       this._transposeInstances,
       this._lfoInstances,
       this._gainInstances,
-      this._distortionInstances
+      this._distortionInstances,
+      this._samplerInstances
     ]) {
       const inst = map.get(nodeId);
       if (inst) {
@@ -1148,7 +1184,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         if (!queue || queue.length === 0) continue;
         const nodeData = this._nodes.get(nodeId);
         if (!nodeData) continue;
-        if (nodeData.type === "synth") {
+        if (nodeData.type === "synth" || nodeData.type === "sampler") {
           const events = queue.splice(0, queue.length);
           let pending = this._pendingSynthEvents.get(nodeId);
           if (!pending) {
@@ -1196,9 +1232,10 @@ if (typeof globalThis.TextDecoder === 'undefined') {
       if (this._pendingSynthEvents.size) {
         for (const [nodeId, pending] of this._pendingSynthEvents.entries()) {
           if (!pending.length) continue;
-          const synth = this._getSynthInstance(nodeId);
-          if (synth) {
-            for (const ev of pending) this._applySynthEvent(synth, ev.data);
+          const kind = this._nodes.get(nodeId)?.type;
+          const instance = kind === "sampler" ? this._getSamplerInstance(nodeId) : this._getSynthInstance(nodeId);
+          if (instance) {
+            for (const ev of pending) this._applySynthEvent(instance, ev.data);
           }
           pending.length = 0;
         }
@@ -1349,6 +1386,16 @@ if (typeof globalThis.TextDecoder === 'undefined') {
     if (!inst) {
       inst = new this._wasm.DistortionNode(sampleRate);
       this._distortionInstances.set(nodeId, inst);
+    }
+    return inst;
+  }
+  _getSamplerInstance(nodeId) {
+    let inst = this._samplerInstances.get(nodeId);
+    if (!inst) {
+      const Ctor = this._wasm && this._wasm.SamplerNode;
+      if (typeof Ctor !== "function") return null;
+      inst = new Ctor(sampleRate);
+      this._samplerInstances.set(nodeId, inst);
     }
     return inst;
   }
@@ -1754,7 +1801,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
     if (!data || typeof data.type !== "string") return false;
     if (depth > 64) return false;
     const type = data.type;
-    if (type !== "oscillator" && type !== "synth" && type !== "reverb" && type !== "gain" && type !== "distortion") return false;
+    if (type !== "oscillator" && type !== "synth" && type !== "sampler" && type !== "reverb" && type !== "gain" && type !== "distortion") return false;
     const outL = this._acquireBlockBuffer();
     const outR = this._acquireBlockBuffer();
     this._renderedL.set(nodeId, outL);
@@ -1766,6 +1813,9 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         break;
       case "synth":
         this._renderSynth(nodeId, modded, outL, outR);
+        break;
+      case "sampler":
+        this._renderSampler(nodeId, modded, outL, outR);
         break;
       case "reverb":
         this._renderReverb(nodeId, modded, outL, outR, depth);
@@ -1861,27 +1911,62 @@ if (typeof globalThis.TextDecoder === 'undefined') {
           typeof modded.resonance === "number" ? modded.resonance : 0.2
         );
       }
-      const pending = this._pendingSynthEvents.get(nodeId);
-      if (!pending || !pending.length) {
-        synth.process(outL);
-        outR.set(outL);
-        return;
+      this._processNoteInstanceInSegments(synth, nodeId, outL);
+      outR.set(outL);
+    } catch {
+    }
+  }
+  /**
+   * Render `outL` from a note-driven instrument (Synth or Sampler), splitting at each
+   * pending MIDI event's scheduled frame so a note lands on the sample it was scheduled
+   * for instead of at the next block boundary. Both instrument kinds stage events through
+   * the same `_pendingSynthEvents` map (see the MIDI drain loop in `process()`) and expose
+   * the same note_on/note_off/sustain_pedal/all_notes_off shape, so this one method
+   * renders either.
+   */
+  _processNoteInstanceInSegments(instance, nodeId, outL) {
+    const pending = this._pendingSynthEvents.get(nodeId);
+    if (!pending || !pending.length) {
+      instance.process(outL);
+      return;
+    }
+    let cursor = 0;
+    let index = 0;
+    while (index < pending.length) {
+      const frame = Math.max(cursor, Math.min(outL.length, pending[index].frame));
+      if (frame > cursor) {
+        instance.process(outL.subarray(cursor, frame));
+        cursor = frame;
       }
-      let cursor = 0;
-      let index = 0;
-      while (index < pending.length) {
-        const frame = Math.max(cursor, Math.min(outL.length, pending[index].frame));
-        if (frame > cursor) {
-          synth.process(outL.subarray(cursor, frame));
-          cursor = frame;
-        }
-        while (index < pending.length && pending[index].frame <= cursor) {
-          this._applySynthEvent(synth, pending[index].data);
-          index++;
-        }
+      while (index < pending.length && pending[index].frame <= cursor) {
+        this._applySynthEvent(instance, pending[index].data);
+        index++;
       }
-      if (cursor < outL.length) synth.process(outL.subarray(cursor));
-      pending.length = 0;
+    }
+    if (cursor < outL.length) instance.process(outL.subarray(cursor));
+    pending.length = 0;
+  }
+  _renderSampler(nodeId, modded, outL, outR) {
+    const sampler = this._getSamplerInstance(nodeId);
+    if (!sampler) return;
+    try {
+      if (typeof modded.attack === "number" || typeof modded.decay === "number" || typeof modded.sustain === "number" || typeof modded.release === "number") {
+        sampler.set_adsr?.(
+          typeof modded.attack === "number" ? modded.attack : 1e-3,
+          typeof modded.decay === "number" ? modded.decay : 0.05,
+          typeof modded.sustain === "number" ? modded.sustain : 1,
+          typeof modded.release === "number" ? modded.release : 0.05
+        );
+      }
+      if (typeof modded.gain === "number") sampler.set_gain?.(modded.gain);
+      if (typeof modded.loop === "boolean") sampler.set_loop?.(modded.loop);
+      if (typeof modded.cutoff === "number" || typeof modded.resonance === "number") {
+        sampler.set_filter?.(
+          typeof modded.cutoff === "number" ? modded.cutoff : 2e4,
+          typeof modded.resonance === "number" ? modded.resonance : 0
+        );
+      }
+      this._processNoteInstanceInSegments(sampler, nodeId, outL);
       outR.set(outL);
     } catch {
     }
