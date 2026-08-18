@@ -159,7 +159,6 @@ export default function SamplerNode({ id, data, selected }: SamplerNodeProps) {
         if (!metadata || metadata.length === 0) return;
         const signature = JSON.stringify(metadata);
         if (signature === lastPersistedSignatureRef.current) return; // it's what we just sent
-        lastPersistedSignatureRef.current = signature;
 
         let cancelled = false;
         setStatus("loading");
@@ -167,6 +166,12 @@ export default function SamplerNode({ id, data, selected }: SamplerNodeProps) {
         rehydrateZones(metadata)
             .then((resolved) => {
                 if (cancelled) return;
+                // Written only on success, after the async work — not before it starts.
+                // Writing it eagerly would, under React Strict Mode's dev-only double-invoke,
+                // have the first (soon-cancelled) invocation's synchronous write block the
+                // second (real) invocation's guard check before it ever calls rehydrateZones,
+                // leaving status stuck at "loading" forever.
+                lastPersistedSignatureRef.current = signature;
                 setZones(resolved);
                 audioManager.loadSamplerZones(
                     id,

@@ -248,7 +248,9 @@ export default function AudioNodesEditor({
                     <SidebarHeaderInfo />
                     <SaveLoadPanel
                         onSave={persistence.handleSaveClick}
+                        onSaveZip={persistence.handleSaveZipClick}
                         onLoadObject={persistence.handleLoadFromObject}
+                        onLoadZipFile={persistence.handleLoadZipFile}
                         onLoadDefault={persistence.handleLoadDefault}
                     />
                     <div className="bg-gray-800/80 backdrop-blur-md rounded-xl p-3 shadow border border-gray-700/80 flex-1 overflow-y-auto">

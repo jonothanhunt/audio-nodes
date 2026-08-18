@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@xyflow/react": "^12.11.3",
+    "fflate": "^0.8.3",
     "lucide-react": "^1.31.0",
     "next": "^16.3.1",
     "react": "^19.2.8",
@@ -33,6 +34,7 @@
     "esbuild": "^0.28.2",
     "eslint": "^9.39.5",
     "eslint-config-next": "^16.3.1",
+    "fake-indexeddb": "^6.2.5",
     "tailwindcss": "^4.3.3",
     "typescript": "^6.0.3",
     "vitest": "^4.1.10"

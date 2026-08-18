@@ -4,6 +4,7 @@ import React from "react";
 import type { Edge, Node, ReactFlowInstance, Viewport } from "@xyflow/react";
 import type { ProjectSaveFile } from "@/types/project";
 import { isRecord } from "@/utils/utils";
+import { buildProjectZip, importProjectZip, InvalidProjectZipError } from "@core-audio/client/audio/ProjectZip";
 
 const LOCAL_STORAGE_KEY = "audionodes:lastProject";
 
@@ -81,6 +82,38 @@ export function useProjectPersistence(
         downloadJSON(save, `audionodes-${ts}.json`);
     }, [makeSaveObject, downloadJSON]);
 
+    const downloadBytes = React.useCallback((bytes: Uint8Array, filename: string, mimeType: string) => {
+        const blob = new Blob([bytes as BlobPart], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+    }, []);
+
+    /**
+     * Save as a self-contained `.zip`: the same project.json a plain Save produces, plus
+     * every audio asset any Sampler node references — what actually makes a project
+     * portable to a different machine/browser (see ProjectZip.ts). Plain JSON export
+     * already round-trips a Sampler's structure fine; it just can't carry the audio itself.
+     */
+    const handleSaveZipClick = React.useCallback(async () => {
+        const save = makeSaveObject();
+        const { bytes, missingAssetIds } = await buildProjectZip(save);
+        const ts = new Date().toISOString().replace(/[:.]/g, "-");
+        downloadBytes(bytes, `audionodes-${ts}.zip`, "application/zip");
+        if (missingAssetIds.length) {
+            // Matches this codebase's existing precedent for a one-off warning
+            // (useNodeActions.ts) rather than introducing a toast system for one case.
+            alert(
+                `Saved, but ${missingAssetIds.length} sample${missingAssetIds.length === 1 ? "" : "s"} could not be included — the audio isn't available in this browser (e.g. a starter sound that failed to load). The project will open, but those Sampler nodes will need their audio re-added.`,
+            );
+        }
+    }, [makeSaveObject, downloadBytes]);
+
     const handleLoadFromObject = React.useCallback(
         (obj: unknown, options?: { ignoreViewport?: boolean }) => {
             if (!isRecord(obj)) return false;
@@ -150,21 +183,48 @@ export function useProjectPersistence(
         [handleLoadFromObject],
     );
 
+    /**
+     * Load a project from a portable `.zip`. Restores every bundled asset into the local
+     * asset store *before* touching graph state, so by the time Sampler nodes mount with
+     * their `zones` metadata, the audio those zones reference is already present locally —
+     * the same store SamplerNode's own rehydrate-on-mount effect reads from.
+     */
+    const handleLoadZipFile = React.useCallback(
+        async (file: File, options?: { ignoreViewport?: boolean }) => {
+            try {
+                const bytes = new Uint8Array(await file.arrayBuffer());
+                const { project } = await importProjectZip(bytes);
+                handleLoadFromObject(project, options);
+            } catch (err) {
+                if (err instanceof InvalidProjectZipError) {
+                    alert(`Could not open this .zip: ${err.message}`);
+                } else {
+                    console.error("Failed to import project zip:", err);
+                    alert("Failed to import the project .zip. See the console for details.");
+                }
+            }
+        },
+        [handleLoadFromObject],
+    );
+
     const onDropProjectFile: React.DragEventHandler<HTMLDivElement> =
         React.useCallback(
             (e) => {
                 e.preventDefault();
                 e.stopPropagation();
                 const file = e.dataTransfer?.files?.[0];
-                if (
-                    file &&
-                    (file.type === "application/json" ||
-                        file.name.endsWith(".json"))
-                ) {
+                if (!file) return;
+                if (file.type === "application/json" || file.name.endsWith(".json")) {
                     handleLoadFile(file);
+                } else if (
+                    file.type === "application/zip" ||
+                    file.type === "application/x-zip-compressed" ||
+                    file.name.endsWith(".zip")
+                ) {
+                    void handleLoadZipFile(file);
                 }
             },
-            [handleLoadFile],
+            [handleLoadFile, handleLoadZipFile],
         );
 
     const onDragOverProjectFile: React.DragEventHandler<HTMLDivElement> =
@@ -224,8 +284,10 @@ export function useProjectPersistence(
     return {
         makeSaveObject,
         handleSaveClick,
+        handleSaveZipClick,
         handleLoadFromObject,
         handleLoadFile,
+        handleLoadZipFile,
         onDropProjectFile,
         onDragOverProjectFile,
         // new
