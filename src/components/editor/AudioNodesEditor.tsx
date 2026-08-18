@@ -19,6 +19,8 @@ import "@xyflow/react/dist/style.css";
 import NodeLibrary from "@/components/editor/NodeLibrary";
 import OscillatorNode from "@/components/nodes/OscillatorNode";
 import ReverbNode from "@/components/nodes/ReverbNode";
+import GainNode from "@/components/nodes/GainNode";
+import DistortionNode from "@/components/nodes/DistortionNode";
 import SpeakerNode from "@/components/nodes/SpeakerNode";
 import SequencerNode from "@/components/nodes/SequencerNode";
 import ArpeggiatorNode from "@/components/nodes/ArpeggiatorNode";
@@ -57,6 +59,8 @@ import { AudioManager } from "@core-audio/client/audioManager";
 const nodeTypes = {
     oscillator: OscillatorNode,
     reverb: ReverbNode,
+    gain: GainNode,
+    distortion: DistortionNode,
     speaker: SpeakerNode,
     sequencer: SequencerNode,
     arpeggiator: ArpeggiatorNode,

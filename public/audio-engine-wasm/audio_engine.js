@@ -4,6 +4,124 @@
  */
 /* @ts-self-types="./audio_engine.d.ts" */
 
+/**
+ * Saturation/overdrive: boost the signal (`drive`), run it through the same soft clipper
+ * the synth already uses to tame its mix (A5), then normalise back down (`output`) so
+ * cranking drive doesn't just get progressively louder — it gets progressively more
+ * saturated at a controllable level.
+ */
+export class DistortionNode {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        DistortionNodeFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_distortionnode_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    get drive() {
+        const ret = wasm.distortionnode_drive(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @param {number} sample_rate
+     */
+    constructor(sample_rate) {
+        const ret = wasm.distortionnode_new(sample_rate);
+        this.__wbg_ptr = ret;
+        DistortionNodeFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @returns {number}
+     */
+    get output() {
+        const ret = wasm.distortionnode_output(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @param {Float32Array} input
+     * @param {Float32Array} output
+     */
+    process(input, output) {
+        const ptr0 = passArrayF32ToWasm0(input, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        var ptr1 = passArrayF32ToWasm0(output, wasm.__wbindgen_malloc);
+        var len1 = WASM_VECTOR_LEN;
+        wasm.distortionnode_process(this.__wbg_ptr, ptr0, len0, ptr1, len1, output);
+    }
+    /**
+     * @param {number} drive
+     */
+    set drive(drive) {
+        wasm.distortionnode_set_drive(this.__wbg_ptr, drive);
+    }
+    /**
+     * @param {number} output
+     */
+    set output(output) {
+        wasm.distortionnode_set_output(this.__wbg_ptr, output);
+    }
+}
+if (Symbol.dispose) DistortionNode.prototype[Symbol.dispose] = DistortionNode.prototype.free;
+
+/**
+ * A single smoothed multiplier on an audio signal. Deliberately the simplest possible
+ * node — no shaping, no state beyond the smoother — so it is cheap to insert anywhere a
+ * patch needs a level trim or a mult point for a modulated gain.
+ */
+export class GainNode {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        GainNodeFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_gainnode_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    get gain() {
+        const ret = wasm.gainnode_gain(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @param {number} sample_rate
+     */
+    constructor(sample_rate) {
+        const ret = wasm.gainnode_new(sample_rate);
+        this.__wbg_ptr = ret;
+        GainNodeFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {Float32Array} input
+     * @param {Float32Array} output
+     */
+    process(input, output) {
+        const ptr0 = passArrayF32ToWasm0(input, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        var ptr1 = passArrayF32ToWasm0(output, wasm.__wbindgen_malloc);
+        var len1 = WASM_VECTOR_LEN;
+        wasm.gainnode_process(this.__wbg_ptr, ptr0, len0, ptr1, len1, output);
+    }
+    /**
+     * @param {number} gain
+     */
+    set gain(gain) {
+        wasm.gainnode_set_gain(this.__wbg_ptr, gain);
+    }
+}
+if (Symbol.dispose) GainNode.prototype[Symbol.dispose] = GainNode.prototype.free;
+
 export class LfoNode {
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
@@ -354,6 +472,12 @@ function __wbg_get_imports() {
     };
 }
 
+const DistortionNodeFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_distortionnode_free(ptr, 1));
+const GainNodeFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_gainnode_free(ptr, 1));
 const LfoNodeFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_lfonode_free(ptr, 1));

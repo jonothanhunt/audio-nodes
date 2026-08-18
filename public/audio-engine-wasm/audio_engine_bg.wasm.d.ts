@@ -1,12 +1,20 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
+export const __wbg_distortionnode_free: (a: number, b: number) => void;
+export const distortionnode_new: (a: number) => number;
+export const distortionnode_set_drive: (a: number, b: number) => void;
+export const distortionnode_drive: (a: number) => number;
+export const distortionnode_set_output: (a: number, b: number) => void;
+export const distortionnode_output: (a: number) => number;
+export const distortionnode_process: (a: number, b: number, c: number, d: number, e: number, f: any) => void;
+export const __wbg_gainnode_free: (a: number, b: number) => void;
+export const gainnode_new: (a: number) => number;
+export const gainnode_set_gain: (a: number, b: number) => void;
+export const gainnode_process: (a: number, b: number, c: number, d: number, e: number, f: any) => void;
 export const __wbg_oscillatornode_free: (a: number, b: number) => void;
 export const oscillatornode_new: (a: number) => number;
 export const oscillatornode_set_frequency: (a: number, b: number) => void;
-export const oscillatornode_frequency: (a: number) => number;
-export const oscillatornode_set_amplitude: (a: number, b: number) => void;
-export const oscillatornode_amplitude: (a: number) => number;
 export const oscillatornode_set_waveform: (a: number, b: number) => void;
 export const oscillatornode_process: (a: number, b: number, c: number, d: any) => void;
 export const __wbg_reverbnode_free: (a: number, b: number) => void;
@@ -38,7 +46,11 @@ export const __wbg_lfonode_free: (a: number, b: number) => void;
 export const lfonode_new: (a: number) => number;
 export const lfonode_set_params: (a: number, b: number, c: number, d: number) => void;
 export const lfonode_next_value: (a: number, b: number, c: number) => number;
+export const oscillatornode_set_amplitude: (a: number, b: number) => void;
+export const gainnode_gain: (a: number) => number;
+export const oscillatornode_frequency: (a: number) => number;
+export const oscillatornode_amplitude: (a: number) => number;
 export const __wbindgen_externrefs: WebAssembly.Table;
-export const __wbindgen_free: (a: number, b: number, c: number) => void;
 export const __wbindgen_malloc: (a: number, b: number) => number;
+export const __wbindgen_free: (a: number, b: number, c: number) => void;
 export const __wbindgen_start: () => void;

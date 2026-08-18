@@ -120,11 +120,15 @@ In progress. Each node needs a Rust struct, a worklet case, a spec entry and a U
 B5 (`core-audio/wasm/src/dsp/filter.rs`) — a standalone Filter node wrapping it is cheap
 whenever it's wanted, just not built yet.
 
-### 3a. Easy wins
-- [ ] **Gain** — audio in → audio out through a single smoothed multiplier, reusing
-      `SmoothedGain`/`Smoothed` from the phase-2 work directly.
-- [ ] **Distortion / saturation** — a drive/pre-gain param feeding the `soft_clip` primitive
-      already used by the synth's mix stage (A5).
+### 3a. Easy wins ✅ done
+- [x] **Gain** — audio in → audio out through a single smoothed multiplier
+      (`core-audio/wasm/src/nodes/gain.rs`), reusing `Smoothed` from the phase-2 work
+      directly. Verified live: 0.25 gain measured RMS 0.0884 against unity's 0.3536 —
+      ratio 0.2500004.
+- [x] **Distortion / saturation** — drive + output params feeding the `soft_clip`
+      primitive already used by the synth's mix stage (A5)
+      (`core-audio/wasm/src/nodes/distortion.rs`). Verified live: drive 20 measured
+      4.56× the RMS of drive 1 on the same tone.
 
 ### 3b. Sampler + portable assets
 

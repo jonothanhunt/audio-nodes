@@ -6,7 +6,7 @@
 //! the output.
 
 use audio_engine::dsp::{resonance_to_q, soft_clip, Smoothed, StateVariableFilter};
-use audio_engine::nodes::{OscillatorNode, ReverbNode, SynthNode};
+use audio_engine::nodes::{DistortionNode, GainNode, OscillatorNode, ReverbNode, SynthNode};
 
 const SR: f32 = 48_000.0;
 const BLOCK: usize = 128;
@@ -725,5 +725,166 @@ mod synth_filter {
             let out = render(&mut s, 40);
             assert!(out.iter().all(|v| v.is_finite()), "resonance {r} produced non-finite output");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GainNode
+// ---------------------------------------------------------------------------
+
+mod gain {
+    use super::*;
+
+    fn render_gain(node: &mut GainNode, input: &[f32], blocks: usize) -> Vec<f32> {
+        let mut all = Vec::with_capacity(blocks * BLOCK);
+        let mut buf = vec![0.0f32; BLOCK];
+        for _ in 0..blocks {
+            node.process(input, &mut buf);
+            all.extend_from_slice(&buf);
+        }
+        all
+    }
+
+    #[test]
+    fn starts_at_unity() {
+        let mut g = GainNode::new(SR);
+        let input = vec![1.0f32; BLOCK];
+        let out = render_gain(&mut g, &input, 20);
+        assert!((peak(&out) - 1.0).abs() < 1e-3, "peak {}", peak(&out));
+    }
+
+    #[test]
+    fn scales_the_signal_once_settled() {
+        let mut g = GainNode::new(SR);
+        g.set_gain(0.5);
+        let input = vec![1.0f32; BLOCK];
+        // Downward-ramping gain means peak() over the whole render reports the *starting*
+        // value (1.0), not the settled one — the maximum absolute sample is the first one,
+        // before the ramp pulls it down. Check the settled value via the getter instead.
+        // 80 blocks is comfortably past the ~73ms an 8ms-time-constant smoother needs to
+        // cross the -80dB settle epsilon and snap exactly to target.
+        render_gain(&mut g, &input, 80);
+        assert!((g.gain() - 0.5).abs() < 1e-3, "settled gain {}", g.gain());
+    }
+
+    #[test]
+    fn a_gain_change_ramps_rather_than_stepping() {
+        let mut g = GainNode::new(SR);
+        let input = vec![1.0f32; BLOCK];
+        render_gain(&mut g, &input, 20); // settle at unity
+
+        g.set_gain(0.0); // mute
+        let after = render_gain(&mut g, &input, 1);
+        assert!(
+            max_step(&after) < 0.05,
+            "gain mute stepped by {}",
+            max_step(&after)
+        );
+    }
+
+    #[test]
+    fn can_boost_above_unity_but_is_bounded() {
+        let mut g = GainNode::new(SR);
+        g.set_gain(2.0);
+        let input = vec![1.0f32; BLOCK];
+        let out = render_gain(&mut g, &input, 80);
+        assert!((peak(&out) - 2.0).abs() < 1e-3, "peak {}", peak(&out));
+
+        g.set_gain(100.0); // out of range, must clamp rather than blow up
+        let out2 = render_gain(&mut g, &input, 80);
+        assert!(peak(&out2) <= 2.0 + 1e-3, "peak {} exceeded the boost ceiling", peak(&out2));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DistortionNode
+// ---------------------------------------------------------------------------
+
+mod distortion {
+    use super::*;
+
+    fn render_dist(node: &mut DistortionNode, input: &[f32], blocks: usize) -> Vec<f32> {
+        let mut all = Vec::with_capacity(blocks * BLOCK);
+        let mut buf = vec![0.0f32; BLOCK];
+        for _ in 0..blocks {
+            node.process(input, &mut buf);
+            all.extend_from_slice(&buf);
+        }
+        all
+    }
+
+    #[test]
+    fn is_close_to_transparent_at_minimum_drive_with_a_quiet_signal() {
+        let mut d = DistortionNode::new(SR);
+        let input = vec![0.1f32; BLOCK];
+        let out = render_dist(&mut d, &input, 20);
+        // soft_clip is near-unity gain well under its knee (see soft_clipping tests), so a
+        // quiet signal at minimum drive should pass through close to its input level.
+        assert!((peak(&out) - 0.1).abs() < 0.02, "peak {}", peak(&out));
+    }
+
+    #[test]
+    fn higher_drive_saturates_more() {
+        let mut low = DistortionNode::new(SR);
+        low.set_drive(1.0);
+        let mut high = DistortionNode::new(SR);
+        high.set_drive(20.0);
+
+        let input = vec![0.3f32; BLOCK];
+        let low_out = render_dist(&mut low, &input, 20);
+        let high_out = render_dist(&mut high, &input, 20);
+
+        // Both are bounded by soft_clip's ceiling, but the saturated one should sit closer
+        // to it — a quiet input barely reaches soft_clip's knee at drive 1.
+        assert!(peak(&high_out) > peak(&low_out));
+    }
+
+    #[test]
+    fn output_stays_bounded_at_maximum_drive() {
+        let mut d = DistortionNode::new(SR);
+        d.set_drive(30.0);
+        let input = vec![1.0f32; BLOCK];
+        let out = render_dist(&mut d, &input, 20);
+        assert!(peak(&out) <= 2.0 / 3.0 + 0.05, "peak {} exceeded soft_clip's ceiling", peak(&out));
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn output_gain_scales_the_result() {
+        let mut d = DistortionNode::new(SR);
+        d.set_drive(10.0);
+        d.set_output(0.25);
+        let input = vec![1.0f32; BLOCK];
+        // output ramps down from 1.0 to 0.25, so — same reasoning as the gain test above —
+        // measure the settled tail of the render rather than peak() over the whole thing.
+        let out = render_dist(&mut d, &input, 80);
+        let tail = &out[out.len() - BLOCK..];
+        // soft_clip ceiling (2/3) * settled output gain (0.25)
+        assert!((peak(tail) - (2.0 / 3.0 * 0.25)).abs() < 0.02, "tail peak {}", peak(tail));
+    }
+
+    #[test]
+    fn a_drive_change_ramps_rather_than_stepping() {
+        let mut d = DistortionNode::new(SR);
+        d.set_drive(1.0);
+        let input = vec![0.5f32; BLOCK];
+        render_dist(&mut d, &input, 20); // settle
+
+        d.set_drive(30.0);
+        let after = render_dist(&mut d, &input, 1);
+        assert!(
+            max_step(&after) < 0.1,
+            "drive change stepped by {}",
+            max_step(&after)
+        );
+    }
+
+    #[test]
+    fn is_silent_for_silence_regardless_of_drive() {
+        let mut d = DistortionNode::new(SR);
+        d.set_drive(30.0);
+        let input = vec![0.0f32; BLOCK];
+        let out = render_dist(&mut d, &input, 20);
+        assert!(peak(&out) < 1e-6, "peak {}", peak(&out));
     }
 }

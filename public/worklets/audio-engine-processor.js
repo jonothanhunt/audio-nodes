@@ -92,6 +92,8 @@ class EngineProcessor extends AudioWorkletProcessor {
     this._synthInstances = /* @__PURE__ */ new Map();
     this._transposeInstances = /* @__PURE__ */ new Map();
     this._lfoInstances = /* @__PURE__ */ new Map();
+    this._gainInstances = /* @__PURE__ */ new Map();
+    this._distortionInstances = /* @__PURE__ */ new Map();
     this._lfoValues = /* @__PURE__ */ new Map();
     this._paramConnections = [];
     this._midiQueues = /* @__PURE__ */ new Map();
@@ -207,6 +209,8 @@ if (typeof globalThis.TextDecoder === 'undefined') {
       code += '\ntry { globalThis.SynthNode = typeof SynthNode !== "undefined" ? SynthNode : globalThis.SynthNode; } catch(_){}';
       code += '\ntry { globalThis.MidiTransposeNode = typeof MidiTransposeNode !== "undefined" ? MidiTransposeNode : globalThis.MidiTransposeNode; } catch(_){}';
       code += '\ntry { globalThis.LfoNode = typeof LfoNode !== "undefined" ? LfoNode : globalThis.LfoNode; } catch(_){}';
+      code += '\ntry { globalThis.GainNode = typeof GainNode !== "undefined" ? GainNode : globalThis.GainNode; } catch(_){}';
+      code += '\ntry { globalThis.DistortionNode = typeof DistortionNode !== "undefined" ? DistortionNode : globalThis.DistortionNode; } catch(_){}';
       new Function(code)();
       if (typeof _global.__wbg_init_default !== "function") {
         throw new Error(
@@ -221,7 +225,9 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         ReverbNode: _global.ReverbNode,
         SynthNode: _global.SynthNode,
         MidiTransposeNode: _global.MidiTransposeNode,
-        LfoNode: _global.LfoNode
+        LfoNode: _global.LfoNode,
+        GainNode: _global.GainNode,
+        DistortionNode: _global.DistortionNode
       };
       if (typeof this._wasm.SynthNode !== "function") {
         this.port.postMessage({
@@ -486,41 +492,23 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         this._lfoValues.clear();
         this._sequencers.clear();
         this._arps.clear();
-        for (const inst of this._oscInstances.values()) {
-          try {
-            inst.free?.();
-          } catch {
+        for (const map of [
+          this._oscInstances,
+          this._reverbInstances,
+          this._synthInstances,
+          this._transposeInstances,
+          this._lfoInstances,
+          this._gainInstances,
+          this._distortionInstances
+        ]) {
+          for (const inst of map.values()) {
+            try {
+              inst.free?.();
+            } catch {
+            }
           }
+          map.clear();
         }
-        for (const inst of this._reverbInstances.values()) {
-          try {
-            inst.free?.();
-          } catch {
-          }
-        }
-        for (const inst of this._synthInstances.values()) {
-          try {
-            inst.free?.();
-          } catch {
-          }
-        }
-        for (const inst of this._transposeInstances.values()) {
-          try {
-            inst.free?.();
-          } catch {
-          }
-        }
-        for (const inst of this._lfoInstances.values()) {
-          try {
-            inst.free?.();
-          } catch {
-          }
-        }
-        this._oscInstances.clear();
-        this._reverbInstances.clear();
-        this._synthInstances.clear();
-        this._transposeInstances.clear();
-        this._lfoInstances.clear();
         this._transposeNoteState.clear();
         this._midiQueues.clear();
         this._nodeGains.clear();
@@ -821,7 +809,9 @@ if (typeof globalThis.TextDecoder === 'undefined') {
       this._reverbInstances,
       this._synthInstances,
       this._transposeInstances,
-      this._lfoInstances
+      this._lfoInstances,
+      this._gainInstances,
+      this._distortionInstances
     ]) {
       const inst = map.get(nodeId);
       if (inst) {
@@ -1346,6 +1336,22 @@ if (typeof globalThis.TextDecoder === 'undefined') {
     }
     return inst;
   }
+  _getGainInstance(nodeId) {
+    let inst = this._gainInstances.get(nodeId);
+    if (!inst) {
+      inst = new this._wasm.GainNode(sampleRate);
+      this._gainInstances.set(nodeId, inst);
+    }
+    return inst;
+  }
+  _getDistortionInstance(nodeId) {
+    let inst = this._distortionInstances.get(nodeId);
+    if (!inst) {
+      inst = new this._wasm.DistortionNode(sampleRate);
+      this._distortionInstances.set(nodeId, inst);
+    }
+    return inst;
+  }
   _getSynthInstance(nodeId) {
     let inst = this._synthInstances.get(nodeId);
     if (!inst) {
@@ -1748,7 +1754,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
     if (!data || typeof data.type !== "string") return false;
     if (depth > 64) return false;
     const type = data.type;
-    if (type !== "oscillator" && type !== "synth" && type !== "reverb") return false;
+    if (type !== "oscillator" && type !== "synth" && type !== "reverb" && type !== "gain" && type !== "distortion") return false;
     const outL = this._acquireBlockBuffer();
     const outR = this._acquireBlockBuffer();
     this._renderedL.set(nodeId, outL);
@@ -1763,6 +1769,12 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         break;
       case "reverb":
         this._renderReverb(nodeId, modded, outL, outR, depth);
+        break;
+      case "gain":
+        this._renderGain(nodeId, modded, outL, outR, depth);
+        break;
+      case "distortion":
+        this._renderDistortion(nodeId, modded, outL, outR, depth);
         break;
     }
     this._applyNodeFade(nodeId, outL, outR);
@@ -1885,6 +1897,37 @@ if (typeof globalThis.TextDecoder === 'undefined') {
       if (typeof modded.wetMix === "number") rev.wet_mix = modded.wetMix;
       if (!hasInput && !this._hasAudibleTail(nodeId)) return;
       rev.process(inL, outL);
+      outR.set(outL);
+    } catch {
+    } finally {
+      this._releaseBuffer(inL);
+      this._releaseBuffer(inR);
+    }
+  }
+  _renderGain(nodeId, modded, outL, outR, depth) {
+    const inL = this._acquireBuffer();
+    const inR = this._acquireBuffer();
+    try {
+      if (!this._sumAudioInputs(nodeId, inL, inR, depth)) return;
+      const gain = this._getGainInstance(nodeId);
+      if (typeof modded.gain === "number") gain.gain = modded.gain;
+      gain.process(inL, outL);
+      outR.set(outL);
+    } catch {
+    } finally {
+      this._releaseBuffer(inL);
+      this._releaseBuffer(inR);
+    }
+  }
+  _renderDistortion(nodeId, modded, outL, outR, depth) {
+    const inL = this._acquireBuffer();
+    const inR = this._acquireBuffer();
+    try {
+      if (!this._sumAudioInputs(nodeId, inL, inR, depth)) return;
+      const dist = this._getDistortionInstance(nodeId);
+      if (typeof modded.drive === "number") dist.drive = modded.drive;
+      if (typeof modded.output === "number") dist.output = modded.output;
+      dist.process(inL, outL);
       outR.set(outL);
     } catch {
     } finally {

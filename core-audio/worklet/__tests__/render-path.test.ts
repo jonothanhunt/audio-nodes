@@ -3,6 +3,8 @@ import {
     audioEdge,
     BLOCK_SIZE,
     createEngine,
+    FakeDistortion,
+    FakeGain,
     FakeOscillator,
     FakeReverb,
     FakeSynth,
@@ -114,6 +116,69 @@ describe('B2 — nested reverbs do not share an input buffer', () => {
         expect(innerPeak).toBeGreaterThan(0.9);
         expect(outerPeak).toBeGreaterThan(0.9);
         expect(outerPeak).toBeCloseTo(innerPeak, 3);
+    });
+});
+
+describe('Gain node', () => {
+    it('forwards the gain param to the DSP instance', () => {
+        engine.setNode('osc', { type: 'oscillator', frequency: 440, amplitude: 1 });
+        engine.setNode('g', { type: 'gain', gain: 0.4 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([audioEdge('osc', 'g'), audioEdge('g', 'spk')]);
+
+        engine.render();
+
+        expect(FakeGain.instances[0].gain).toBe(0.4);
+    });
+
+    it('sits in the render chain like any other effect (reuses the shared cache, fade, etc.)', () => {
+        engine.setNode('osc', { type: 'oscillator', frequency: 440, amplitude: 1 });
+        engine.setNode('g', { type: 'gain', gain: 1 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([audioEdge('osc', 'g'), audioEdge('g', 'spk')]);
+
+        engine.renderBlocks(60); // past the entry fade
+        const { left } = engine.render();
+
+        expect(FakeGain.instances[0].processCalls).toBeGreaterThan(0);
+        expect(peak(left)).toBeGreaterThan(0);
+    });
+
+    it('does not construct a DSP instance for a gain node with nothing feeding it', () => {
+        engine.setNode('g', { type: 'gain', gain: 1 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([audioEdge('g', 'spk')]); // no source into 'g'
+
+        engine.render();
+
+        expect(FakeGain.instances).toHaveLength(0);
+    });
+});
+
+describe('Distortion node', () => {
+    it('forwards drive and output params to the DSP instance', () => {
+        engine.setNode('osc', { type: 'oscillator', frequency: 440, amplitude: 1 });
+        engine.setNode('dist', { type: 'distortion', drive: 12, output: 0.6 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([audioEdge('osc', 'dist'), audioEdge('dist', 'spk')]);
+
+        engine.render();
+
+        expect(FakeDistortion.instances[0].drive).toBe(12);
+        expect(FakeDistortion.instances[0].output).toBe(0.6);
+    });
+
+    it('sits in the render chain like any other effect', () => {
+        engine.setNode('osc', { type: 'oscillator', frequency: 440, amplitude: 1 });
+        engine.setNode('dist', { type: 'distortion', drive: 5, output: 1 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([audioEdge('osc', 'dist'), audioEdge('dist', 'spk')]);
+
+        engine.renderBlocks(60);
+        const { left } = engine.render();
+
+        expect(FakeDistortion.instances[0].processCalls).toBeGreaterThan(0);
+        expect(peak(left)).toBeGreaterThan(0);
     });
 });
 

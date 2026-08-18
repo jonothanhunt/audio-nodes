@@ -1,4 +1,4 @@
-import { Waves, Sparkles, Speaker, Music, ToggleLeft, Hash, Type, List, Camera, Cpu, StickyNote, Divide, FoldVertical, Expand, Split } from "lucide-react";
+import { Waves, Sparkles, Speaker, Music, ToggleLeft, Hash, Type, List, Camera, Cpu, StickyNote, Divide, FoldVertical, Expand, Split, SlidersHorizontal, Zap } from "lucide-react";
 
 export type NodeCategoryName = "Synthesis" | "Effects" | "Sequencing" | "Utility" | "Value" | "Logic";
 
@@ -35,6 +35,8 @@ export const NODE_CATEGORIES: CategoryEntry[] = [
         kind: "effect",
         nodes: [
             { type: "reverb", name: "Reverb", description: "Spatial reverberation", tag: "effect", icon: Sparkles },
+            { type: "gain", name: "Gain", description: "Level trim / mult point", tag: "effect", icon: SlidersHorizontal },
+            { type: "distortion", name: "Distortion", description: "Soft-clip saturation / overdrive", tag: "effect", icon: Zap },
         ],
     },
     {

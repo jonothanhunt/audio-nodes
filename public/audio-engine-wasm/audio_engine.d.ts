@@ -1,6 +1,34 @@
 /* tslint:disable */
 /* eslint-disable */
 
+/**
+ * Saturation/overdrive: boost the signal (`drive`), run it through the same soft clipper
+ * the synth already uses to tame its mix (A5), then normalise back down (`output`) so
+ * cranking drive doesn't just get progressively louder — it gets progressively more
+ * saturated at a controllable level.
+ */
+export class DistortionNode {
+    free(): void;
+    [Symbol.dispose](): void;
+    constructor(sample_rate: number);
+    process(input: Float32Array, output: Float32Array): void;
+    drive: number;
+    output: number;
+}
+
+/**
+ * A single smoothed multiplier on an audio signal. Deliberately the simplest possible
+ * node — no shaping, no state beyond the smoother — so it is cheap to insert anywhere a
+ * patch needs a level trim or a mult point for a modulated gain.
+ */
+export class GainNode {
+    free(): void;
+    [Symbol.dispose](): void;
+    constructor(sample_rate: number);
+    process(input: Float32Array, output: Float32Array): void;
+    gain: number;
+}
+
 export class LfoNode {
     free(): void;
     [Symbol.dispose](): void;
@@ -79,12 +107,20 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_distortionnode_free: (a: number, b: number) => void;
+    readonly distortionnode_new: (a: number) => number;
+    readonly distortionnode_set_drive: (a: number, b: number) => void;
+    readonly distortionnode_drive: (a: number) => number;
+    readonly distortionnode_set_output: (a: number, b: number) => void;
+    readonly distortionnode_output: (a: number) => number;
+    readonly distortionnode_process: (a: number, b: number, c: number, d: number, e: number, f: any) => void;
+    readonly __wbg_gainnode_free: (a: number, b: number) => void;
+    readonly gainnode_new: (a: number) => number;
+    readonly gainnode_set_gain: (a: number, b: number) => void;
+    readonly gainnode_process: (a: number, b: number, c: number, d: number, e: number, f: any) => void;
     readonly __wbg_oscillatornode_free: (a: number, b: number) => void;
     readonly oscillatornode_new: (a: number) => number;
     readonly oscillatornode_set_frequency: (a: number, b: number) => void;
-    readonly oscillatornode_frequency: (a: number) => number;
-    readonly oscillatornode_set_amplitude: (a: number, b: number) => void;
-    readonly oscillatornode_amplitude: (a: number) => number;
     readonly oscillatornode_set_waveform: (a: number, b: number) => void;
     readonly oscillatornode_process: (a: number, b: number, c: number, d: any) => void;
     readonly __wbg_reverbnode_free: (a: number, b: number) => void;
@@ -116,9 +152,13 @@ export interface InitOutput {
     readonly lfonode_new: (a: number) => number;
     readonly lfonode_set_params: (a: number, b: number, c: number, d: number) => void;
     readonly lfonode_next_value: (a: number, b: number, c: number) => number;
+    readonly oscillatornode_set_amplitude: (a: number, b: number) => void;
+    readonly gainnode_gain: (a: number) => number;
+    readonly oscillatornode_frequency: (a: number) => number;
+    readonly oscillatornode_amplitude: (a: number) => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

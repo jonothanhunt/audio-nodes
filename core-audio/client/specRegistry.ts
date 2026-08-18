@@ -9,6 +9,8 @@
 import { NodeSpec } from "@/components/editor/types";
 import { spec as oscillatorSpec } from "@/components/nodes/OscillatorNode";
 import { spec as reverbSpec } from "@/components/nodes/ReverbNode";
+import { spec as gainSpec } from "@/components/nodes/GainNode";
+import { spec as distortionSpec } from "@/components/nodes/DistortionNode";
 import { spec as speakerSpec } from "@/components/nodes/SpeakerNode";
 import { spec as sequencerSpec } from "@/components/nodes/SequencerNode";
 import { spec as arpeggiatorSpec } from "@/components/nodes/ArpeggiatorNode";
@@ -37,6 +39,8 @@ type SpecLike = Pick<NodeSpec, "params" | "inputs" | "outputs">;
 const SPEC_REGISTRY: Record<string, SpecLike> = {
     oscillator: oscillatorSpec,
     reverb: reverbSpec,
+    gain: gainSpec,
+    distortion: distortionSpec,
     speaker: speakerSpec,
     sequencer: sequencerSpec as SpecLike,
     arpeggiator: arpeggiatorSpec,

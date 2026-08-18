@@ -115,6 +115,53 @@ export class FakeReverb {
     }
 }
 
+/** Gain stand-in: multiplies the input by the last-set gain, recording what it saw. */
+export class FakeGain {
+    static instances: FakeGain[] = [];
+    gain = 1;
+    processCalls = 0;
+    lastInput: number[] = [];
+    freed = false;
+
+    constructor(public readonly sampleRate: number) {
+        FakeGain.instances.push(this);
+    }
+
+    process(input: Float32Array, output: Float32Array): void {
+        this.processCalls++;
+        this.lastInput = Array.from(input);
+        for (let i = 0; i < output.length; i++) output[i] = input[i] * this.gain;
+    }
+
+    free(): void {
+        this.freed = true;
+    }
+}
+
+/** Distortion stand-in: records drive/output and passes the input through unmodified. */
+export class FakeDistortion {
+    static instances: FakeDistortion[] = [];
+    drive = 1;
+    output = 1;
+    processCalls = 0;
+    lastInput: number[] = [];
+    freed = false;
+
+    constructor(public readonly sampleRate: number) {
+        FakeDistortion.instances.push(this);
+    }
+
+    process(input: Float32Array, output: Float32Array): void {
+        this.processCalls++;
+        this.lastInput = Array.from(input);
+        for (let i = 0; i < output.length; i++) output[i] = input[i];
+    }
+
+    free(): void {
+        this.freed = true;
+    }
+}
+
 /** Synth stand-in that records MIDI calls and emits a constant when notes are held. */
 export class FakeSynth {
     static instances: FakeSynth[] = [];
@@ -217,6 +264,8 @@ export function resetFakes(): void {
     FakeSynth.instances = [];
     FakeLfo.instances = [];
     FakeLfo.nextValue = 0;
+    FakeGain.instances = [];
+    FakeDistortion.instances = [];
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +341,8 @@ export async function createEngine(): Promise<Engine> {
         SynthNode: FakeSynth,
         LfoNode: FakeLfo,
         MidiTransposeNode: FakeTranspose,
+        GainNode: FakeGain,
+        DistortionNode: FakeDistortion,
     };
     processor._ready = true;
     processor._loading = false;

@@ -76,6 +76,31 @@ interface WasmLfoNodeConstructor {
 }
 
 // ---------------------------------------------------------------------------
+// GainNode
+// ---------------------------------------------------------------------------
+interface WasmGainNode extends WasmFreeable {
+    gain: number;
+    process(input: Float32Array, output: Float32Array): void;
+}
+
+interface WasmGainNodeConstructor {
+    new(sampleRate: number): WasmGainNode;
+}
+
+// ---------------------------------------------------------------------------
+// DistortionNode
+// ---------------------------------------------------------------------------
+interface WasmDistortionNode extends WasmFreeable {
+    drive: number;
+    output: number;
+    process(input: Float32Array, output: Float32Array): void;
+}
+
+interface WasmDistortionNodeConstructor {
+    new(sampleRate: number): WasmDistortionNode;
+}
+
+// ---------------------------------------------------------------------------
 // MidiTransposeNode
 // ---------------------------------------------------------------------------
 interface WasmMidiTransposeNode extends WasmFreeable {
@@ -96,4 +121,6 @@ interface WasmEngineModule {
     SynthNode: WasmSynthNodeConstructor;
     MidiTransposeNode: WasmMidiTransposeNodeConstructor;
     LfoNode: WasmLfoNodeConstructor;
+    GainNode: WasmGainNodeConstructor;
+    DistortionNode: WasmDistortionNodeConstructor;
 }
