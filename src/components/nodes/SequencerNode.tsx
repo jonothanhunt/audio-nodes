@@ -169,81 +169,29 @@ export default function SequencerNode({ id, data, selected }: SequencerNodeProps
         }
     }, [data.steps, id, lengthClamped, normalizeGrid, noteCount, onParameterChange]);
 
-    // Playhead state: start at -1 so first sequencerStep event to 0 triggers MIDI emission exactly on quantized start
+    // Playhead state, driven purely by the worklet's step notifications now — note emission
+    // itself happens inside the worklet (see _sequencerAdvanceToStep in the worklet), which
+    // computes note on/off directly from the step grid at the moment a step is reached
+    // instead of round-tripping through a React render with no timing information attached.
+    // This state is UI-only: which column to highlight.
     const [currentStep, setCurrentStep] = React.useState(-1);
-    const prevStepRef = React.useRef<number>(-1);
-    const startedRef = React.useRef(false); // becomes true after first step event received
 
-    // External step updates now come from global transport via custom event listener
     React.useEffect(() => {
         const handler = (e: Event) => {
             const detail = (e as CustomEvent).detail as { nodeId: string; stepIndex: number };
             if (!detail || detail.nodeId !== id) return;
             setCurrentStep(detail.stepIndex);
-            if (!startedRef.current) startedRef.current = true;
         };
         window.addEventListener("audioNodesSequencerStep", handler as EventListener);
         return () => window.removeEventListener("audioNodesSequencerStep", handler as EventListener);
     }, [id]);
 
-    // Emit MIDI on step change
+    // Clear the playhead highlight when stopped. Sending note-offs on stop is the worklet's
+    // job (its setSequencerPlay/param-modulation handlers already do it from the note set
+    // they were tracking) — nothing to do here beyond the UI.
     React.useEffect(() => {
-        if (!data || typeof data.onEmitMidi !== "function") return;
-        // Gate: only emit if the worklet has confirmed a step (startedRef) OR playingProp is true.
-        // Using startedRef here allows modulation-driven play (e.g. Bool node) to emit MIDI
-        // even when React state hasn't caught up to the actual playing state yet.
-        if (!startedRef.current && !playingProp) return;
-        if (currentStep < 0) return;
-        const emit = data.onEmitMidi as (
-            sourceId: string,
-            events: Array<{ data: [number, number, number]; atFrame?: number; atTimeMs?: number }>,
-        ) => void;
-        const prev = prevStepRef.current;
-        const curr = currentStep;
-        const events: Array<{ data: [number, number, number] }> = [];
-        const channel = 0;
-        const NOTE_ON = 0x90 | channel;
-        const NOTE_OFF = 0x80 | channel;
-        for (let noteIdx = 0; noteIdx < noteCount; noteIdx++) {
-            const wasOn = prev >= 0 ? (steps[prev]?.[noteIdx] || false) : false;
-            const isOn = steps[curr]?.[noteIdx] || false;
-            const midiNote = bottomMidi + noteIdx;
-            if (isOn) events.push({ data: [NOTE_ON, midiNote, 100] });
-            if (wasOn && !isOn) events.push({ data: [NOTE_OFF, midiNote, 0] });
-        }
-        if (events.length) emit(id, events);
-        prevStepRef.current = curr;
-    }, [currentStep, playingProp, bottomMidi, noteCount, steps, id, data]);
-
-    // When stopping, send note-offs to avoid hanging notes
-    React.useEffect(() => {
-        if (!playingProp) {
-            if (!data || typeof data.onEmitMidi !== "function") return;
-            const emit = data.onEmitMidi as (
-                sourceId: string,
-                events: Array<{
-                    data: [number, number, number];
-                    atFrame?: number;
-                    atTimeMs?: number;
-                }>,
-            ) => void;
-            const channel = 0;
-            const NOTE_OFF = 0x80 | channel;
-            const events: Array<{ data: [number, number, number] }> = [];
-            const s = currentStep >= 0 ? (steps[currentStep] || []) : [];
-            for (let noteIdx = 0; noteIdx < noteCount; noteIdx++) {
-                if (s[noteIdx]) {
-                    const midiNote = bottomMidi + noteIdx;
-                    events.push({ data: [NOTE_OFF, midiNote, 0] });
-                }
-            }
-            if (events.length) emit(id, events);
-            // Reset refs so re-playing starts with a clean slate
-            startedRef.current = false;
-            prevStepRef.current = -1;
-            setCurrentStep(-1);
-        }
-    }, [playingProp, data, steps, currentStep, noteCount, bottomMidi, id]);
+        if (!playingProp) setCurrentStep(-1);
+    }, [playingProp]);
 
     // Adjust steps when length or note range change (preserve absolute MIDI notes)
     const prevRangeRef = React.useRef<{ bottomMidi: number; topMidi: number }>({

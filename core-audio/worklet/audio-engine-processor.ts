@@ -119,6 +119,23 @@ const LFO_WAVEFORM_INDEX: Record<string, number> = {
     square: 3,
 };
 
+// Chromatic scale starting at C — mirrors NOTE_NAMES in src/components/editor/SequencerGrid.tsx.
+// Duplicated rather than imported: the worklet bundle has no module imports (see the
+// esbuild config in scripts/build-worklet.js), and this is small and stable enough that
+// keeping it in sync by hand is cheap.
+const NOTE_NAME_ORDER = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const NOTE_NAME_PATTERN = /^(C#?|D#?|E|F#?|G#?|A#?|B)(-?\d+)$/;
+
+/** Parse a note name like "C4" or "G#3" into a MIDI note number. Mirrors noteToMidi in SequencerNode.tsx. */
+function noteNameToMidi(note: string): number {
+    const m = NOTE_NAME_PATTERN.exec(note);
+    if (!m) return 60; // fallback C4
+    const idx = NOTE_NAME_ORDER.indexOf(m[1]);
+    const octave = parseInt(m[2], 10);
+    if (idx < 0 || Number.isNaN(octave)) return 60;
+    return (octave + 1) * 12 + idx;
+}
+
 // ---------------------------------------------------------------------------
 // Gain smoothing
 // ---------------------------------------------------------------------------
@@ -1335,6 +1352,9 @@ if (typeof globalThis.TextDecoder === 'undefined') {
             const blockEndFrame = blockStartFrame + blockSize;
             if (t.nextBeatFrame < blockStartFrame) t.nextBeatFrame = blockStartFrame;
             while (t.nextBeatFrame >= blockStartFrame && t.nextBeatFrame < blockEndFrame) {
+                // Where in this block the beat actually falls, for sample-accurate note
+                // scheduling on sequencer starts/syncs below (mirrors the arp's stepFrame).
+                const beatFrame = Math.max(0, Math.min(blockSize - 1, Math.round(t.nextBeatFrame - blockStartFrame)));
                 // Apply pending BPM
                 if (t.pendingBpm != null && t.pendingBpmBeat === t.beatIndex) {
                     t.bpm = t.pendingBpm;
@@ -1356,10 +1376,9 @@ if (typeof globalThis.TextDecoder === 'undefined') {
                     try { this.port.postMessage({ type: "syncScheduled", beatIndex: t.beatIndex }); } catch { }
                     for (const [nid, entry] of this._sequencers.entries()) {
                         if (!entry.isPlaying) continue;
-                        entry.stepIndex = 0;
                         entry.beatsAccum = 0;
                         entry._startedOnce = true;
-                        try { this.port.postMessage({ type: "sequencerStep", nodeId: nid, stepIndex: 0 }); } catch { }
+                        this._sequencerAdvanceToStep(nid, entry, 0, beatFrame);
                     }
                     t.syncAllNextBeat = false;
                 }
@@ -1380,7 +1399,7 @@ if (typeof globalThis.TextDecoder === 'undefined') {
                 for (const [nid, entry] of this._sequencers.entries()) {
                     if (entry.isPlaying && entry._startedOnce === false) {
                         entry._startedOnce = true;
-                        try { this.port.postMessage({ type: "sequencerStep", nodeId: nid, stepIndex: 0 }); } catch { }
+                        this._sequencerAdvanceToStep(nid, entry, 0, beatFrame);
                     }
                 }
                 t.nextBeatFrame += t.framesPerBeat;
@@ -1402,13 +1421,22 @@ if (typeof globalThis.TextDecoder === 'undefined') {
                     if (!isFinite(length) || length < 1) length = 16;
                     if (length > 256) length = 256;
                     let advanced = false;
+                    let nextStep = entry.stepIndex;
                     while (entry.beatsAccum >= stepDurationBeats) {
                         entry.beatsAccum -= stepDurationBeats;
-                        entry.stepIndex = (entry.stepIndex + 1) % length;
+                        nextStep = (nextStep + 1) % length;
                         advanced = true;
                     }
                     if (advanced) {
-                        try { this.port.postMessage({ type: "sequencerStep", nodeId: nid, stepIndex: entry.stepIndex }); } catch { }
+                        // Leftover beatsAccum is how far past the step boundary this block
+                        // already ran, so the step actually landed that many frames before
+                        // the block end — same derivation as the arpeggiator's stepFrame.
+                        const framesPastStep = entry.beatsAccum * t.framesPerBeat;
+                        const stepFrame = Math.max(
+                            0,
+                            Math.min(blockSize - 1, Math.round(blockSize - framesPastStep)),
+                        );
+                        this._sequencerAdvanceToStep(nid, entry, nextStep, stepFrame);
                     }
                 }
             }
@@ -1581,6 +1609,62 @@ if (typeof globalThis.TextDecoder === 'undefined') {
         }
 
         return true;
+    }
+
+    /** The MIDI note range a sequencer's grid rows span, from its fromNote/toNote params. */
+    _sequencerNoteRange(data: NodeData): { bottomMidi: number; noteCount: number } {
+        const fromMidi = noteNameToMidi(typeof data.fromNote === 'string' ? data.fromNote : 'C4');
+        const toMidi = noteNameToMidi(typeof data.toNote === 'string' ? data.toNote : 'C5');
+        const bottomMidi = Math.min(fromMidi, toMidi);
+        const noteCount = Math.max(fromMidi, toMidi) - bottomMidi + 1;
+        return { bottomMidi, noteCount };
+    }
+
+    /**
+     * The set of MIDI notes active at one step of a sequencer's grid.
+     *
+     * `data.steps` is `steps[column][row]`, row 0 = the bottom of the note range — the same
+     * layout SequencerNode.tsx builds and persists. This is the worklet-side mirror of the
+     * "Emit MIDI on step change" effect that used to live there.
+     */
+    _sequencerStepNotes(data: NodeData, stepIndex: number): Set<number> {
+        const notes = new Set<number>();
+        const steps = data.steps;
+        if (!Array.isArray(steps)) return notes;
+        const column = steps[stepIndex];
+        if (!Array.isArray(column)) return notes;
+        const { bottomMidi } = this._sequencerNoteRange(data);
+        for (let row = 0; row < column.length; row++) {
+            if (column[row]) notes.add(bottomMidi + row);
+        }
+        return notes;
+    }
+
+    /**
+     * Move a sequencer to `stepIndex`: diff the new step's active notes against what was
+     * already sounding, emit Note On/Off for the difference, and notify the main thread so
+     * the UI can highlight the current column.
+     *
+     * This used to be split across two threads: the worklet posted `sequencerStep`, a React
+     * effect in SequencerNode diffed the grid and called back with the MIDI events — a
+     * round trip through a render on every step, with no timing information surviving the
+     * trip. Computing it here means a sequencer note is exactly as tight as the arpeggiator
+     * already was.
+     */
+    _sequencerAdvanceToStep(nodeId: string, entry: SequencerEntry, stepIndex: number, atFrame?: number): void {
+        entry.stepIndex = stepIndex;
+        const data = this._nodes.get(nodeId);
+        const newSet = data ? this._sequencerStepNotes(data, stepIndex) : new Set<number>();
+
+        const offs: MidiEvent[] = [];
+        for (const n of entry.activeNotes) if (!newSet.has(n)) offs.push({ data: [0x80, n & 0x7f, 0], atFrame });
+        const ons: MidiEvent[] = [];
+        for (const n of newSet) if (!entry.activeNotes.has(n)) ons.push({ data: [0x90, n & 0x7f, 100], atFrame });
+        if (offs.length) this._broadcastSequencerMIDI(nodeId, offs);
+        if (ons.length) this._broadcastSequencerMIDI(nodeId, ons);
+        entry.activeNotes = newSet;
+
+        try { this.port.postMessage({ type: 'sequencerStep', nodeId, stepIndex }); } catch { }
     }
 
     _arpApplyOutputSet(nodeId: string, a: ArpEntry, newSet: Set<number>, atFrame?: number): void {
@@ -2184,6 +2268,12 @@ if (typeof globalThis.TextDecoder === 'undefined') {
             }
             if (typeof modded.glide === 'number') synth.set_glide?.(modded.glide);
             if (typeof modded.gain === 'number') synth.set_gain?.(modded.gain);
+            if (typeof modded.cutoff === 'number' || typeof modded.resonance === 'number') {
+                synth.set_filter?.(
+                    typeof modded.cutoff === 'number' ? modded.cutoff : 10000,
+                    typeof modded.resonance === 'number' ? modded.resonance : 0.2,
+                );
+            }
 
             // Render in segments split at each event's frame, so a note lands on the sample
             // it was scheduled for instead of at the next block boundary.

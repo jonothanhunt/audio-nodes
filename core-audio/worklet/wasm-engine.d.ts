@@ -52,6 +52,8 @@ interface WasmSynthNode extends WasmFreeable {
     set_glide(timeMs: number): void;
     set_gain(gain: number): void;
     set_max_voices(max: number): void;
+    /** cutoffHz: lowpass corner; resonance: 0..1 (mapped internally to Q). */
+    set_filter?(cutoffHz: number, resonance: number): void;
     /** True while any voice is still sounding — lets the worklet wait out a release. */
     is_active?(): boolean;
     process(output: Float32Array): void;

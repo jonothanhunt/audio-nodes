@@ -123,6 +123,7 @@ export class FakeSynth {
     held = new Set<number>();
     adsr: number[] | null = null;
     gain = 0.5;
+    filter: [number, number] | null = null;
     processCalls = 0;
     freed = false;
 
@@ -148,6 +149,9 @@ export class FakeSynth {
         this.gain = g;
     }
     set_max_voices(_n: number): void { }
+    set_filter(cutoffHz: number, resonance: number): void {
+        this.filter = [cutoffHz, resonance];
+    }
     is_active(): boolean {
         return this.held.size > 0;
     }

@@ -279,6 +279,15 @@ export class SynthNode {
         wasm.synthnode_set_adsr(this.__wbg_ptr, attack, decay, sustain, release);
     }
     /**
+     * `cutoff_hz`: lowpass corner frequency. `resonance`: 0..1, mapped internally via
+     * `resonance_to_q` — see that function for why it isn't linear.
+     * @param {number} cutoff_hz
+     * @param {number} resonance
+     */
+    set_filter(cutoff_hz, resonance) {
+        wasm.synthnode_set_filter(this.__wbg_ptr, cutoff_hz, resonance);
+    }
+    /**
      * @param {number} gain
      */
     set_gain(gain) {

@@ -59,14 +59,14 @@ Ordered by audible impact. IDs match `docs/AUDIO-AUDIT.md`.
       and arp steps carry the sub-block frame they fell on
 - [x] B7 — the shipped default project had an edge React Flow could not draw (stale
       `sourceHandle`), so one cable was invisible on first load
-- [ ] B6 — **sequencer steps round-trip through React.** Bigger than B3 was: every note
-      goes audio thread → main thread → React render → audio thread, so timing is at the
-      mercy of UI work. Fix is to let the worklet emit sequencer notes directly, as it
-      already does for the arpeggiator. Behavioural change — **agree before building.**
-- [ ] B5 — the Synth's **Cutoff**, **Resonance** and **Preset** controls are wired to
-      nothing: no filter exists in the Rust crate and no preset handling exists anywhere.
-      Fixing this is the same work as the roadmap's Filter node, so it is folded into
-      phase 3 below.
+- [x] B6 — sequencer notes are now computed inside the worklet (`_sequencerAdvanceToStep`,
+      mirroring the arp's `_arpApplyOutputSet`), not round-tripped through a React render.
+      Verified live with a bare `AudioContext` wired straight to the worklet — no React
+      page at all — and the sequencer still played correctly-timed notes.
+- [x] B5 — the Synth's **Cutoff**/**Resonance** now drive a real state-variable filter
+      (`core-audio/wasm/src/dsp/filter.rs`), and **Preset** writes a param bundle once on
+      selection. Verified live: 300 Hz cutoff measured ~15× quieter than 18 kHz on the same
+      note.
 - [ ] B4 — stereo path and a real reverb topology (defer to the effects roadmap)
 
 ### 2c. Audio-thread and message-port cost ✅ done
@@ -86,14 +86,15 @@ Ordered by audible impact. IDs match `docs/AUDIO-AUDIT.md`.
       node's `data`
 
 ### 2e. Verification
-- [x] Regression tests for the render plan, fade envelopes, and fan-out pitch — 81 vitest
-      specs (up from 14, one suite of which was erroring) plus 35 native Rust DSP tests.
+- [x] Regression tests for the render plan, fade envelopes, and fan-out pitch — 89 vitest
+      specs (up from 14, one suite of which was erroring) plus 45 native Rust DSP tests.
       `npm run test:all` runs both.
 - [x] Measured in a real browser against the compiled WASM: fan-out now renders at 440 Hz
       instead of an octave up, mute and disconnect both fade to exactly zero with no step
       beyond the waveform's own slope, a four-note chord no longer ducks the notes already
-      sounding, and retriggering a held note does not click. Full table in
-      docs/AUDIO-AUDIT.md → "Verification". UI verified after the @xyflow migration too.
+      sounding, retriggering a held note does not click, the filter measurably attenuates,
+      and the sequencer plays correctly-timed notes with zero React involvement. Full table
+      in docs/AUDIO-AUDIT.md → "Verification". UI verified after the @xyflow migration too.
 - [ ] Still worth a human listen — the measurements say the steps are gone, but ears catch
       things meters do not.
 - [ ] CI workflow: lint + typecheck + test + wasm build (roadmap "Quality/Maintenance").
@@ -114,26 +115,42 @@ maximum sample-to-sample step, which is the measurable form of "does not click".
 
 ## Phase 3 — roadmap features
 
-Not started. Each item needs a Rust node, a worklet case, a spec entry and a UI component
-(`README.md` → "Authoring a Node"). Suggested order — **to be confirmed before building:**
+In progress. Each node needs a Rust struct, a worklet case, a spec entry and a UI component
+(`README.md` → "Authoring a Node"). Filter's DSP already landed inside the synth as part of
+B5 (`core-audio/wasm/src/dsp/filter.rs`) — a standalone Filter node wrapping it is cheap
+whenever it's wanted, just not built yet.
 
-1. **Filter (state-variable, multi-mode)** — put first because it is not really a new
-   feature: the Synth already ships Cutoff and Resonance controls that do nothing (B5), and
-   the help text already promises them. One filter implementation fixes those *and* becomes
-   the standalone Filter node the roadmap asks for. Also the most-missed synth building
-   block generally.
-2. **Gain** — near-free now that the smoothing helper from A1 exists.
-3. **ADSR envelope generator with modulation outputs** — lets an envelope drive any param.
-   The synth's envelope is most of the way there and could be factored out to share.
-4. **Mixer** (summing + per-channel mute/solo) and **Meter / Scope** — both lean on the
-   render cache from B1, which already renders each node exactly once per quantum.
-5. **Distortion / saturation** — the soft clipper from A5 is directly reusable.
-6. **Delay (mono / ping-pong)** — worth doing after B4, since ping-pong needs a real stereo
-   path and the graph is currently mono duplicated to both channels.
+### 3a. Easy wins
+- [ ] **Gain** — audio in → audio out through a single smoothed multiplier, reusing
+      `SmoothedGain`/`Smoothed` from the phase-2 work directly.
+- [ ] **Distortion / saturation** — a drive/pre-gain param feeding the `soft_clip` primitive
+      already used by the synth's mix stage (A5).
 
-Also worth folding in while touching the synth: **presets** should be a main-thread concern
-(a preset selection writes the individual param values), which makes the existing dead
-Preset select work.
+### 3b. Sampler + portable assets
 
-Deferred until the above lands: sampler, chorus/flanger/phaser, EQ/compressor, offline
-render, mod matrix, scale quantiser, clock node, SIMD exploration.
+The larger piece of this phase. Requirements gathered from the user:
+- GarageBand Quick-Sampler-style ease of use: drop a file (or drag-and-drop), the node
+  auto-detects the root pitch and plays it back correctly-pitched across the keyboard —
+  no manual key-mapping required for the common case.
+- Look at open-source prior art for pitch detection and multi-sample/zone mapping (e.g. SFZ,
+  common note-name-in-filename conventions) rather than reinventing it blind.
+- Local-first: assets persist locally (no server), uploadable by the user, with a small set
+  of curated CC0/public-domain starter one-shots fetchable on demand.
+- **Portability is a hard requirement, not a nice-to-have**: project export must be a
+  self-contained `.zip` (project.json + an assets folder with the actual audio), so a
+  project can move to a different machine/browser with zero broken references.
+
+Planned shape (subject to what the research step below turns up):
+- [ ] Research pitch-detection algorithm choice and multi-sample zone conventions (task:
+      "Research: sample playback UX and pitch-detection/mapping approach")
+- [ ] Local asset store: IndexedDB-backed, content-addressed, with object URLs for playback;
+      drag-and-drop + file-picker upload UI
+- [ ] Sampler Rust node: one-shot/loop playback, pitched by resampling to the target MIDI
+      note relative to a root note, reusing the existing envelope/ADSR shape from SynthNode
+- [ ] Curated CC0 starter one-shots, fetched on demand rather than bundled into the app
+- [ ] Project export/import as `.zip` — `project.json` + `assets/*`, restoring assets into
+      the local store on import
+
+Deferred until the above lands: chorus/flanger/phaser, EQ/compressor, offline render, mod
+matrix, scale quantiser, clock node, SIMD exploration, standalone Filter/Mixer/Meter nodes,
+ADSR envelope-generator node, Delay (wants the stereo path from B4 first).

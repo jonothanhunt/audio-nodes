@@ -5,7 +5,7 @@
 //! enough to be heard as a click**, expressed as a bound on the maximum first difference of
 //! the output.
 
-use audio_engine::dsp::{soft_clip, Smoothed};
+use audio_engine::dsp::{resonance_to_q, soft_clip, Smoothed, StateVariableFilter};
 use audio_engine::nodes::{OscillatorNode, ReverbNode, SynthNode};
 
 const SR: f32 = 48_000.0;
@@ -537,6 +537,193 @@ mod reverb {
                 out.iter().all(|v| v.is_finite()),
                 "NaN leaked into the feedback path"
             );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StateVariableFilter (B5 — the Synth's Cutoff/Resonance controls)
+// ---------------------------------------------------------------------------
+
+mod filter {
+    use super::*;
+
+    fn sine(freq: f32, len: usize, sample_rate: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / sample_rate).sin())
+            .collect()
+    }
+
+    /// RMS of the settled portion, skipping the filter's initial transient.
+    fn settled_rms(filter: &mut StateVariableFilter, input: &[f32], cutoff: f32, q: f32) -> f32 {
+        let out: Vec<f32> = input
+            .iter()
+            .map(|&s| filter.process(s, cutoff, q).low)
+            .collect();
+        let settle = out.len() / 4;
+        let tail = &out[settle..];
+        (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn passes_a_tone_well_below_cutoff_at_near_unity() {
+        let mut f = StateVariableFilter::new(SR);
+        let input = sine(200.0, 4000, SR);
+        let input_rms = settled_rms(&mut StateVariableFilter::new(SR), &input, 1_000_000.0, 0.707); // effectively bypassed
+        let out_rms = settled_rms(&mut f, &input, 8000.0, 0.707);
+        assert!(
+            out_rms > input_rms * 0.9,
+            "200 Hz through an 8 kHz lowpass should pass through mostly unattenuated: {out_rms} vs {input_rms}"
+        );
+    }
+
+    #[test]
+    fn attenuates_a_tone_well_above_cutoff() {
+        let mut passthrough = StateVariableFilter::new(SR);
+        let mut cut = StateVariableFilter::new(SR);
+        let input = sine(8000.0, 4000, SR);
+        let input_rms = settled_rms(&mut passthrough, &input, 1_000_000.0, 0.707);
+        let out_rms = settled_rms(&mut cut, &input, 300.0, 0.707);
+        assert!(
+            out_rms < input_rms * 0.3,
+            "8 kHz through a 300 Hz lowpass should be substantially attenuated: {out_rms} vs {input_rms}"
+        );
+    }
+
+    #[test]
+    fn resonance_boosts_energy_near_the_cutoff() {
+        // A tone sitting right at the cutoff frequency should come out louder with high
+        // resonance than with low resonance — that peak is the whole point of the knob.
+        let mut low_q = StateVariableFilter::new(SR);
+        let mut high_q = StateVariableFilter::new(SR);
+        let input = sine(1000.0, 4000, SR);
+        let low = settled_rms(&mut low_q, &input, 1000.0, resonance_to_q(0.0));
+        let high = settled_rms(&mut high_q, &input, 1000.0, resonance_to_q(0.95));
+        assert!(high > low, "high resonance ({high}) should exceed low resonance ({low})");
+    }
+
+    #[test]
+    fn resonance_to_q_stays_in_range() {
+        assert!((resonance_to_q(0.0) - 0.5).abs() < 1e-6);
+        assert!((resonance_to_q(1.0) - 18.0).abs() < 1e-6);
+        for r in [-1.0f32, 0.3, 0.7, 2.0] {
+            let q = resonance_to_q(r);
+            assert!((0.5..=18.0).contains(&q), "r={r} -> q={q}");
+        }
+    }
+
+    #[test]
+    fn stays_stable_and_finite_at_maximum_resonance_with_a_hot_input() {
+        let mut f = StateVariableFilter::new(SR);
+        let q = resonance_to_q(1.0);
+        let mut prev = 0.0f32;
+        for i in 0..20_000 {
+            // A cheap deterministic pseudo-noise input, hot enough to stress the filter.
+            let x = ((i as f32 * 12.9898).sin() * 43758.5453).fract() * 4.0 - 2.0;
+            let out = f.process(x, 500.0, q);
+            assert!(out.low.is_finite(), "blew up at sample {i}");
+            assert!(out.low.abs() < 100.0, "output ({}) is not just unstable but explosive at sample {i}", out.low);
+            prev = out.low;
+        }
+        let _ = prev;
+    }
+
+    #[test]
+    fn cutoff_can_change_every_sample_without_producing_non_finite_output() {
+        // Exercises the exact situation an LFO-modulated cutoff creates.
+        let mut f = StateVariableFilter::new(SR);
+        for i in 0..10_000 {
+            let cutoff = 200.0 + 5000.0 * (0.5 + 0.5 * (i as f32 * 0.01).sin());
+            let out = f.process(1.0, cutoff, resonance_to_q(0.8));
+            assert!(out.low.is_finite());
+        }
+    }
+
+    #[test]
+    fn reset_clears_ringing_state() {
+        let mut f = StateVariableFilter::new(SR);
+        for _ in 0..500 {
+            f.process(1.0, 500.0, resonance_to_q(0.9));
+        }
+        f.reset();
+        // Immediately after reset, a silent input should produce silence — no leftover ring.
+        let out = f.process(0.0, 500.0, resonance_to_q(0.9));
+        assert_eq!(out.low, 0.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SynthNode filter integration (B5)
+// ---------------------------------------------------------------------------
+
+mod synth_filter {
+    use super::*;
+
+    fn synth() -> SynthNode {
+        let mut s = SynthNode::new(SR);
+        s.set_adsr(0.001, 0.05, 1.0, 0.05); // sustain at full so the tone is steady
+        s.set_gain(1.0);
+        s.set_waveform(2); // sawtooth: rich harmonics, so filtering is audible
+        s
+    }
+
+    #[test]
+    fn a_low_cutoff_reduces_output_energy_relative_to_a_fully_open_filter() {
+        let mut open = synth();
+        open.set_filter(20000.0, 0.0);
+        open.note_on(84, 127); // a high note, rich in harmonics above a low cutoff
+        let open_out = render(&mut open, 60);
+
+        let mut closed = synth();
+        closed.set_filter(300.0, 0.0);
+        closed.note_on(84, 127);
+        let closed_out = render(&mut closed, 60);
+
+        let rms = |b: &[f32]| (b.iter().map(|s| s * s).sum::<f32>() / b.len() as f32).sqrt();
+        assert!(
+            rms(&closed_out) < rms(&open_out) * 0.7,
+            "closed filter ({}) should be quieter than open ({})",
+            rms(&closed_out),
+            rms(&open_out)
+        );
+    }
+
+    #[test]
+    fn a_cutoff_change_does_not_click_at_the_instant_of_the_change() {
+        // A big cutoff jump on a resonant filter genuinely does keep changing the output
+        // fast as it sweeps across the input's harmonics — that's a filter sweep doing its
+        // job, not a click. What must not happen is a *discontinuity* right at the instant
+        // the target changes, the way assigning cutoff without any smoothing would produce.
+        // So this isolates the single sample at the boundary, rather than bounding the step
+        // size across the whole subsequent sweep.
+        let mut s = synth();
+        s.set_filter(300.0, 0.0);
+        s.note_on(69, 127);
+        let settled = render(&mut s, 40);
+        let last_before = *settled.last().unwrap();
+        // The signal's own natural step size just before the change — the yardstick a
+        // "click" has to be measured against, since it scales with this waveform/cutoff.
+        let natural_step = max_step(&settled[settled.len() - 32..]);
+
+        s.set_filter(15000.0, 0.0);
+        let mut first_after = [0.0f32; 1];
+        s.process(&mut first_after);
+
+        let boundary_step = (first_after[0] - last_before).abs();
+        assert!(
+            boundary_step < natural_step * 5.0 + 0.05,
+            "cutoff change produced a boundary step of {boundary_step}, {natural_step} was the signal's own natural step"
+        );
+    }
+
+    #[test]
+    fn filter_output_stays_finite_across_the_full_resonance_range() {
+        for r in [0.0f32, 0.5, 0.9, 1.0] {
+            let mut s = synth();
+            s.set_filter(400.0, r);
+            s.note_on(60, 127);
+            let out = render(&mut s, 40);
+            assert!(out.iter().all(|v| v.is_finite()), "resonance {r} produced non-finite output");
         }
     }
 }

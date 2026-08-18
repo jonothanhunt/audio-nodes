@@ -150,25 +150,32 @@ Arpeggiator steps now carry the sub-block frame they actually fell on, computed 
 leftover in the beat accumulator. Events for a synth with no audio path are still applied
 (rather than dropped) so note state stays coherent if it is patched in while a key is held.
 
-### ☐ B6. Sequencer steps make a round trip through React
-This one dwarfs B3 and was found while fixing it.
+### ☑ B6. Sequencer steps made a round trip through React
+This one dwarfed B3 and was found while fixing it.
 
-The worklet detects a sequencer step and posts `sequencerStep` to the main thread.
-`SequencerNode` receives it in a `useEffect`, works out which notes changed, and calls
-`onEmitMidi` — which posts the notes *back* to the worklet, with no timing information
-attached. So every sequencer note is: audio thread → main thread → React render → audio
-thread, and lands at whatever block boundary it happens to arrive on.
+The worklet detected a sequencer step and posted `sequencerStep` to the main thread.
+`SequencerNode` received it in a `useEffect`, worked out which notes changed, and called
+`onEmitMidi` — which posted the notes *back* to the worklet, with no timing information
+attached. So every sequencer note was: audio thread → main thread → React render → audio
+thread, landing at whatever block boundary it happened to arrive on. A main-thread round
+trip through a React render is tens of milliseconds under load and varies with whatever
+else the page is doing, against B3's 2.9 ms block quantisation — an order of magnitude
+worse, and structural rather than incidental.
 
-Block quantisation is 2.9 ms. A main-thread round trip through a React render is tens of
-milliseconds under load, and it varies with whatever else the page is doing — so sequencer
-timing is at the mercy of UI work. Every fix in section C reduces main-thread load and so
-tightens this indirectly, but the jitter is structural.
+**Fix:** the worklet now computes sequencer notes itself, mirroring how the arpeggiator
+already worked. `_sequencerStepNotes` reads the step grid straight out of node data
+(`steps`/`fromNote`/`toNote`, all of which already arrive via `updateNode`) and
+`_sequencerAdvanceToStep` diffs the new step's notes against what was already sounding —
+same shape as the arp's `_arpApplyOutputSet`. Step-advance events now carry a sub-block
+`atFrame` too, derived the same way as the arp's (the leftover in the beat accumulator),
+so a sequencer note is exactly as tight as an arp note. `sequencerStep` still exists but is
+now purely a UI notification for the step highlight; `SequencerNode.tsx` lost its two
+MIDI-emitting effects and the refs (`startedRef`, `prevStepRef`) that existed only to
+gate them.
 
-**Planned fix:** let the worklet emit sequencer notes itself, the way it already does for
-the arpeggiator. It has everything it needs — the step grid, `fromNote`/`toNote` and
-`length` all arrive via `updateNode` already. The `sequencerStep` message stays, but purely
-to drive the UI's step highlight, where late delivery is invisible. This is a behavioural
-change to how patterns are played, so it is worth agreeing before building.
+Verified live in a browser with a bare `AudioContext` wired directly to the compiled
+worklet — no React page, no `AudioManager`, nothing but raw postMessage calls — and the
+sequencer played correctly-timed notes purely from worklet-internal state.
 
 ### ☑ B7. The shipped default project had an unrenderable edge
 `public/projects/default-project.json` wired its first Sequencer to a Synth with
@@ -184,13 +191,13 @@ are `midi-out` on both. Normalising those ids would prevent a repeat, but it wou
 invalidate the edges in any project users have already saved, so it needs a migration rather
 than a rename.
 
-### ☐ B5. Three Synth controls are wired to nothing
+### ☑ B5. Three Synth controls were wired to nothing
 The Synth node's `NodeSpec` declares **Cutoff** (20–20000 Hz), **Resonance** (0–1) and a
 **Preset** select (Init/Pluck/Pad/Bass), and `NodeHelpPopover` documents Cutoff/Resonance as
-"filter frequency and resonance". Nothing forwards any of them: there are zero references to
-`cutoff`, `resonance` or `preset` in the worklet or in the Rust crate, and `SynthNode` has no
-filter and no preset handling at all. Dragging those sliders is silent, which reads as a bug
-in the audio engine even though the engine never sees them.
+"filter frequency and resonance". Nothing forwarded any of them: there were zero references
+to `cutoff`, `resonance` or `preset` in the worklet or in the Rust crate, and `SynthNode` had
+no filter and no preset handling at all. Dragging those sliders was silent, which reads as a
+bug in the audio engine even though the engine never saw them.
 
 Found by sweeping every node spec's declared param keys against what the worklet and the
 Rust crate actually consume. The other flagged keys turned out to be legitimately
@@ -198,11 +205,22 @@ main-thread-only: `midi-input`'s `deviceId`/`channel` are applied by `useMidiAcc
 `sequencer`'s `fromNote`/`toNote` build the grid's note range in the component, and
 `logic-condition.dataType` / `value-select.options` are presentation only.
 
-**Planned fix:** implement a state-variable filter in the DSP layer and wire it into
-`SynthNode` per voice (or post-mix). This is the cheapest way to make two existing controls
-real, and the same filter is the roadmap's standalone multi-mode Filter node — so it is
-worth doing before the other roadmap items. Presets then become a main-thread concern: a
-preset selection should write the individual param values.
+**Fix:** added `core-audio/wasm/src/dsp/filter.rs` — a Zavalishin topology-preserving-
+transform state-variable filter, chosen because it stays stable even while cutoff/resonance
+are modulated every sample (an LFO driving Cutoff, or the smoothed control mid-ramp), unlike
+naive SVF designs. `SynthNode` runs it post-mix (VCF ahead of the VCA/gain stage, the
+conventional order) rather than per-voice, so resonance can't self-oscillate on every held
+note simultaneously and the cost stays O(1) regardless of polyphony. Resonance is mapped to
+Q with a squared curve (`resonance_to_q`) since a linear mapping spends most of the knob's
+travel on barely-audible change. Cutoff and resonance are smoothed the same way oscillator
+amplitude is (A7), so sweeping the knob or driving it from a modulation source doesn't
+zipper. Presets became a main-thread concern in `SynthesizerNode.tsx`: selecting a preset
+writes a bundle of param values once (like recalling a patch), tracked with a ref so it
+does not re-fire and stomp hand-tweaked knobs when a saved project reloads with that preset
+already selected.
+
+Verified live: cutoff at 300 Hz measured ~15× quieter (RMS 0.018 vs 0.268) than cutoff at
+18 kHz on the same sawtooth note, driving the actual compiled WASM in a browser.
 
 ### ☐ B4. Reverb is mono-only and a single comb filter
 `rev.process(inL, temp)` uses the left channel as a mono input and writes the same signal
@@ -326,10 +344,10 @@ Both are UI-internal — they do not change how anything looks or behaves.
 
 Two layers, both automated (`npm run test:all`):
 
-- **81 vitest specs** drive the *compiled* worklet through its real message port, with
+- **89 vitest specs** drive the *compiled* worklet through its real message port, with
   stand-ins for the worklet globals and fake WASM nodes. The fake oscillator's sample
   counter doubles as its phase, which makes the B1 fan-out regression directly assertable.
-- **35 native Rust tests** (`cargo test`, enabled by adding `rlib` to `crate-type`). Most
+- **45 native Rust tests** (`cargo test`, enabled by adding `rlib` to `crate-type`). Most
   assert a bound on the maximum sample-to-sample step of the output, which is the measurable
   form of "does not click".
 
@@ -350,6 +368,8 @@ empirically rather than structurally:
 | One note / four-note chord peak | 0.24 → 0.67 | **A5** — chord no longer ducks the notes already sounding |
 | Retrigger a held note, max step | 0.051 | **A4** — no click |
 | Console + engine errors | none | — |
+| Cutoff 300 Hz vs 18 kHz, same note, RMS | 0.018 vs 0.268 (~15× quieter) | **B5** — filter attenuates for real |
+| Sequencer driven by raw worklet messages, no React page at all | 4+ steps, audible notes, 0 errors | **B6** — timing no longer depends on a React round trip |
 
 The editor UI was also checked after the `@xyflow/react` v12 migration: 8 nodes, 14 edges,
 53 handles and the minimap all render, node dragging works, and there are no console errors.

@@ -1,5 +1,10 @@
-use crate::dsp::{soft_clip, OscillatorCore, Waveform};
+use crate::dsp::{resonance_to_q, soft_clip, OscillatorCore, Smoothed, StateVariableFilter, Waveform};
 use wasm_bindgen::prelude::*;
+
+/// Cutoff/resonance are smoothed at the same rate as the oscillator's amplitude smoothing —
+/// fast enough to feel immediate, slow enough that sweeping the knob (or driving it from an
+/// LFO) does not zipper.
+const FILTER_SMOOTHING_SEC: f32 = 0.008;
 
 /// Envelope stage times shorter than this are clamped. A literal zero-length stage is an
 /// instantaneous jump in amplitude, i.e. a click; 1.5 ms still reads as "instant" musically
@@ -98,6 +103,11 @@ pub struct SynthNode {
     sustain_pedal: bool,
     /// Per-sample envelope decrement applied to a voice being stolen.
     steal_step: f32,
+
+    // Filter (applied post-mix — see `process`)
+    filter: StateVariableFilter,
+    cutoff: Smoothed,
+    resonance: Smoothed,
 }
 
 #[wasm_bindgen]
@@ -118,6 +128,10 @@ impl SynthNode {
             voices: vec![Voice::new(); max_voices],
             sustain_pedal: false,
             steal_step: 1.0 / (STEAL_FADE_SEC * sample_rate).max(1.0),
+
+            filter: StateVariableFilter::new(sample_rate),
+            cutoff: Smoothed::new(10_000.0, FILTER_SMOOTHING_SEC, sample_rate),
+            resonance: Smoothed::new(0.2, FILTER_SMOOTHING_SEC, sample_rate),
         }
     }
 
@@ -230,6 +244,14 @@ impl SynthNode {
         self.gain = gain.clamp(0.0, 1.0);
     }
 
+    /// `cutoff_hz`: lowpass corner frequency. `resonance`: 0..1, mapped internally via
+    /// `resonance_to_q` — see that function for why it isn't linear.
+    #[wasm_bindgen]
+    pub fn set_filter(&mut self, cutoff_hz: f32, resonance: f32) {
+        self.cutoff.set_target(cutoff_hz.max(10.0));
+        self.resonance.set_target(resonance.clamp(0.0, 1.0));
+    }
+
     #[wasm_bindgen]
     pub fn set_max_voices(&mut self, max: u32) {
         let max = max.clamp(1, 32) as usize;
@@ -309,12 +331,21 @@ impl SynthNode {
                 acc += osc * v.env * v.velocity;
             }
 
+            // Filter (VCF) runs on the raw voice sum, ahead of the output gain (VCA) — the
+            // conventional subtractive-synth order, and it means the Gain knob does not
+            // change what the filter hears. One filter for the whole mix rather than one
+            // per voice: resonance self-oscillating on every held note at once would be
+            // loud and expensive for little musical benefit.
+            let cutoff = self.cutoff.tick();
+            let q = resonance_to_q(self.resonance.tick());
+            let filtered = self.filter.process(acc, cutoff, q).low;
+
             // Fixed per-voice level with soft saturation on the sum, rather than dividing
             // by the live voice count. Normalising by voice count made every note on/off
             // change the loudness of every other sounding note (audible as pumping on
             // chords); saturating instead keeps each note's level stable and lets the sum
             // compress gracefully when a big chord is held.
-            let s = soft_clip(acc * self.gain);
+            let s = soft_clip(filtered * self.gain);
             *sample = if s.is_finite() { s } else { 0.0 };
         }
     }

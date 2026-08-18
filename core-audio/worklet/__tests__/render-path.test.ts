@@ -9,6 +9,7 @@ import {
     midiEdge,
     paramEdge,
     peak,
+    SAMPLE_RATE,
     type Engine,
 } from './harness';
 
@@ -483,6 +484,163 @@ describe('MIDI routing', () => {
         engine.render();
 
         expect(FakeSynth.instances[0].held.size).toBe(0);
+    });
+});
+
+describe('B5 — synth filter (cutoff/resonance) reaches the DSP node', () => {
+    it('forwards cutoff and resonance from node data to the WASM instance', () => {
+        engine.setNode('syn', { type: 'synth', gain: 0.5, cutoff: 2500, resonance: 0.6 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([audioEdge('syn', 'spk')]);
+
+        engine.render();
+
+        expect(FakeSynth.instances[0].filter).toEqual([2500, 0.6]);
+    });
+
+    it('does not call set_filter when cutoff/resonance are absent from node data', () => {
+        // In real usage the spec's declared defaults (10000/0.2) get filled in on mount by
+        // useNodeSpec, so this only happens for a hand-built node like this test's. The
+        // Rust constructor already starts at sane defaults, so skipping the call rather
+        // than fabricating one is correct, not a gap.
+        engine.setNode('syn', { type: 'synth', gain: 0.5 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([audioEdge('syn', 'spk')]);
+
+        engine.render();
+
+        expect(FakeSynth.instances[0].filter).toBeNull();
+    });
+
+    it('lets a modulation source drive cutoff like any other param', () => {
+        engine.setNode('num', { type: 'value-number', value: 900 });
+        engine.setNode('syn', { type: 'synth', gain: 0.5, cutoff: 10000 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([
+            paramEdge('num', 'syn', 'cutoff'),
+            audioEdge('syn', 'spk'),
+        ]);
+
+        engine.render();
+
+        expect(FakeSynth.instances[0].filter![0]).toBe(900);
+    });
+});
+
+describe('B6 — sequencer note emission happens in the worklet, not via a React round trip', () => {
+    it('_sequencerStepNotes reads the grid directly from node data', () => {
+        const data = {
+            type: 'sequencer',
+            fromNote: 'C4',
+            toNote: 'C#4', // two rows: C4 (bottom, row 0) and C#4 (row 1)
+            steps: [
+                [true, false], // step 0: C4 only
+                [false, true], // step 1: C#4 only
+                [true, true],  // step 2: both
+                [false, false], // step 3: silence
+            ],
+        };
+        const notes0 = engine.processor._sequencerStepNotes(data, 0);
+        const notes1 = engine.processor._sequencerStepNotes(data, 1);
+        const notes2 = engine.processor._sequencerStepNotes(data, 2);
+        const notes3 = engine.processor._sequencerStepNotes(data, 3);
+        expect([...notes0]).toEqual([60]); // C4
+        expect([...notes1]).toEqual([61]); // C#4
+        expect([...notes2].sort()).toEqual([60, 61]);
+        expect([...notes3]).toEqual([]);
+    });
+
+    it('_sequencerAdvanceToStep diffs against what was already sounding and fans out MIDI', () => {
+        engine.setNode('seq', {
+            type: 'sequencer',
+            fromNote: 'C4',
+            toNote: 'D4', // three rows: C4, C#4, D4
+            length: 3,
+            steps: [
+                [true, false, false], // step 0: C4
+                [true, true, false],  // step 1: C4 held + C#4 new
+                [false, false, true], // step 2: C4+C#4 off, D4 new
+            ],
+        });
+        engine.setNode('syn', { type: 'synth', gain: 0.5 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([midiEdge('seq', 'syn'), audioEdge('syn', 'spk')]);
+        engine.render(); // builds the render plan (MIDI fan-out map) with nothing queued yet
+
+        const entry = engine.processor._sequencers.get('seq');
+        expect(entry).toBeDefined();
+
+        engine.processor._sequencerAdvanceToStep('seq', entry, 0);
+        engine.render(); // drains the queued MIDI into the synth
+        expect(FakeSynth.instances[0].notesOn).toEqual([60]);
+        expect(entry.activeNotes).toEqual(new Set([60]));
+
+        engine.processor._sequencerAdvanceToStep('seq', entry, 1);
+        engine.render();
+        // C4 was already sounding and stays on (no redundant note-on); C#4 is new.
+        expect(FakeSynth.instances[0].notesOn).toEqual([60, 61]);
+        expect(entry.activeNotes).toEqual(new Set([60, 61]));
+
+        engine.processor._sequencerAdvanceToStep('seq', entry, 2);
+        engine.render();
+        expect(FakeSynth.instances[0].notesOff.sort()).toEqual([60, 61]);
+        expect(FakeSynth.instances[0].notesOn).toEqual([60, 61, 62]); // D4 = 62
+        expect(entry.activeNotes).toEqual(new Set([62]));
+    });
+
+    it('posts sequencerStep for the UI on every advance, same as before', () => {
+        engine.setNode('seq', { type: 'sequencer', fromNote: 'C4', toNote: 'C4', length: 2, steps: [[true], [false]] });
+        engine.render();
+        const entry = engine.processor._sequencers.get('seq');
+
+        engine.processor._sequencerAdvanceToStep('seq', entry, 1);
+        const posted = engine.port.postedOfType('sequencerStep');
+        expect(posted[posted.length - 1]).toMatchObject({ nodeId: 'seq', stepIndex: 1 });
+    });
+
+    it('end to end: playing a sequencer emits notes at the right steps without any React involvement', () => {
+        // Speed up beat scheduling directly rather than waiting on real 120bpm timing — the
+        // arithmetic under test is the step/note logic, not the bpm-change mechanism itself.
+        engine.processor._transport.bpm = 300;
+        engine.processor._transport.framesPerBeat = (60 / 300) * SAMPLE_RATE;
+
+        engine.setNode('seq', {
+            type: 'sequencer',
+            fromNote: 'C4',
+            toNote: 'C4',
+            length: 2,
+            rateMultiplier: 1,
+            playing: true,
+            steps: [[true], [false]],
+        });
+        engine.setNode('syn', { type: 'synth', gain: 0.5 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([midiEdge('seq', 'syn'), audioEdge('syn', 'spk')]);
+
+        // Comfortably past two beat crossings (quantized start) plus a further step advance.
+        engine.renderBlocks(250);
+
+        expect(FakeSynth.instances[0].notesOn).toContain(60);
+        expect(engine.port.postedOfType('sequencerStep').length).toBeGreaterThan(1);
+    });
+
+    it('a stopped sequencer sends note-offs for whatever was sounding, with no React round trip', () => {
+        engine.setNode('seq', { type: 'sequencer', fromNote: 'C4', toNote: 'C4', length: 1, steps: [[true]] });
+        engine.setNode('syn', { type: 'synth', gain: 0.5 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([midiEdge('seq', 'syn'), audioEdge('syn', 'spk')]);
+        engine.render();
+
+        const entry = engine.processor._sequencers.get('seq');
+        entry.isPlaying = true;
+        engine.processor._sequencerAdvanceToStep('seq', entry, 0);
+        engine.render();
+        expect(FakeSynth.instances[0].held.has(60)).toBe(true);
+
+        engine.port.send({ type: 'setSequencerPlay', nodeId: 'seq', play: false });
+        engine.render();
+        expect(FakeSynth.instances[0].held.has(60)).toBe(false);
+        expect(entry.activeNotes.size).toBe(0);
     });
 });
 

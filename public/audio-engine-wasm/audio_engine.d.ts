@@ -56,6 +56,11 @@ export class SynthNode {
     note_on(note: number, velocity: number): void;
     process(output: Float32Array): void;
     set_adsr(attack: number, decay: number, sustain: number, release: number): void;
+    /**
+     * `cutoff_hz`: lowpass corner frequency. `resonance`: 0..1, mapped internally via
+     * `resonance_to_q` — see that function for why it isn't linear.
+     */
+    set_filter(cutoff_hz: number, resonance: number): void;
     set_gain(gain: number): void;
     set_glide(time_ms: number): void;
     set_max_voices(max: number): void;
@@ -74,42 +79,43 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
-    readonly __wbg_lfonode_free: (a: number, b: number) => void;
-    readonly __wbg_miditransposenode_free: (a: number, b: number) => void;
     readonly __wbg_oscillatornode_free: (a: number, b: number) => void;
+    readonly oscillatornode_new: (a: number) => number;
+    readonly oscillatornode_set_frequency: (a: number, b: number) => void;
+    readonly oscillatornode_frequency: (a: number) => number;
+    readonly oscillatornode_set_amplitude: (a: number, b: number) => void;
+    readonly oscillatornode_amplitude: (a: number) => number;
+    readonly oscillatornode_set_waveform: (a: number, b: number) => void;
+    readonly oscillatornode_process: (a: number, b: number, c: number, d: any) => void;
     readonly __wbg_reverbnode_free: (a: number, b: number) => void;
+    readonly reverbnode_new: (a: number) => number;
+    readonly reverbnode_set_feedback: (a: number, b: number) => void;
+    readonly reverbnode_feedback: (a: number) => number;
+    readonly reverbnode_set_wet_mix: (a: number, b: number) => void;
+    readonly reverbnode_wet_mix: (a: number) => number;
+    readonly reverbnode_tail_peak: (a: number) => number;
+    readonly reverbnode_process: (a: number, b: number, c: number, d: number, e: number, f: any) => void;
     readonly __wbg_synthnode_free: (a: number, b: number) => void;
-    readonly lfonode_new: (a: number) => number;
-    readonly lfonode_next_value: (a: number, b: number, c: number) => number;
-    readonly lfonode_set_params: (a: number, b: number, c: number, d: number) => void;
+    readonly synthnode_new: (a: number) => number;
+    readonly synthnode_note_on: (a: number, b: number, c: number) => void;
+    readonly synthnode_note_off: (a: number, b: number) => void;
+    readonly synthnode_sustain_pedal: (a: number, b: number) => void;
+    readonly synthnode_set_waveform: (a: number, b: number) => void;
+    readonly synthnode_set_adsr: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly synthnode_set_glide: (a: number, b: number) => void;
+    readonly synthnode_set_gain: (a: number, b: number) => void;
+    readonly synthnode_set_filter: (a: number, b: number, c: number) => void;
+    readonly synthnode_set_max_voices: (a: number, b: number) => void;
+    readonly synthnode_is_active: (a: number) => number;
+    readonly synthnode_process: (a: number, b: number, c: number, d: any) => void;
+    readonly __wbg_miditransposenode_free: (a: number, b: number) => void;
     readonly miditransposenode_new: () => number;
     readonly miditransposenode_set_params: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly miditransposenode_transform: (a: number, b: number, c: number, d: number) => [number, number];
-    readonly oscillatornode_amplitude: (a: number) => number;
-    readonly oscillatornode_frequency: (a: number) => number;
-    readonly oscillatornode_new: (a: number) => number;
-    readonly oscillatornode_process: (a: number, b: number, c: number, d: any) => void;
-    readonly oscillatornode_set_amplitude: (a: number, b: number) => void;
-    readonly oscillatornode_set_frequency: (a: number, b: number) => void;
-    readonly oscillatornode_set_waveform: (a: number, b: number) => void;
-    readonly reverbnode_feedback: (a: number) => number;
-    readonly reverbnode_new: (a: number) => number;
-    readonly reverbnode_process: (a: number, b: number, c: number, d: number, e: number, f: any) => void;
-    readonly reverbnode_set_feedback: (a: number, b: number) => void;
-    readonly reverbnode_set_wet_mix: (a: number, b: number) => void;
-    readonly reverbnode_tail_peak: (a: number) => number;
-    readonly reverbnode_wet_mix: (a: number) => number;
-    readonly synthnode_is_active: (a: number) => number;
-    readonly synthnode_new: (a: number) => number;
-    readonly synthnode_note_off: (a: number, b: number) => void;
-    readonly synthnode_note_on: (a: number, b: number, c: number) => void;
-    readonly synthnode_process: (a: number, b: number, c: number, d: any) => void;
-    readonly synthnode_set_adsr: (a: number, b: number, c: number, d: number, e: number) => void;
-    readonly synthnode_set_gain: (a: number, b: number) => void;
-    readonly synthnode_set_glide: (a: number, b: number) => void;
-    readonly synthnode_set_max_voices: (a: number, b: number) => void;
-    readonly synthnode_set_waveform: (a: number, b: number) => void;
-    readonly synthnode_sustain_pedal: (a: number, b: number) => void;
+    readonly __wbg_lfonode_free: (a: number, b: number) => void;
+    readonly lfonode_new: (a: number) => number;
+    readonly lfonode_set_params: (a: number, b: number, c: number, d: number) => void;
+    readonly lfonode_next_value: (a: number, b: number, c: number) => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
