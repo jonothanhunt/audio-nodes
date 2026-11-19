@@ -244,7 +244,10 @@ export class AudioManager {
      */
     loadSamplerZones(
         nodeId: string,
-        zones: Array<{ pcm: Float32Array; sampleRate: number; rootMidi: number; lowMidi: number; highMidi: number }>,
+        zones: Array<{
+            pcm: Float32Array; sampleRate: number; rootMidi: number; lowMidi: number; highMidi: number;
+            startFrac?: number; endFrac?: number; loop?: boolean;
+        }>,
     ) {
         if (!this.audioWorklet) return;
         try {

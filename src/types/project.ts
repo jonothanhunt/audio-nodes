@@ -5,6 +5,11 @@ export interface SavedNode {
     type?: string;
     position: { x: number; y: number };
     data?: Record<string, unknown>;
+    /** Resized dimensions (Notes, Group) — omitted for nodes that size to their content. */
+    width?: number;
+    height?: number;
+    /** Painted below normal (zIndex 0) nodes — used by Group so it reads as an underlay. */
+    zIndex?: number;
 }
 
 export interface SavedEdge {

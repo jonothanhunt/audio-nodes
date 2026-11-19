@@ -63,6 +63,7 @@ export default function Home() {
         getSelectedGraph,
         duplicateGraph,
         duplicateSelection,
+        groupSelection,
         clipboardRef,
         syncRefs,
         nodesRef,
@@ -134,6 +135,7 @@ export default function Home() {
                 audioInitialized={audioInitialized}
                 audioManager={audioManager}
                 // Graph Handlers
+                setNodes={setNodes}
                 onNodesChange={onNodesChange}
                 onEdgesChange={onEdgesChange}
                 onConnect={onConnect}
@@ -150,6 +152,7 @@ export default function Home() {
                     getSelectedGraph,
                     duplicateGraph: (nds: Node[], eds: Edge[], center: boolean) => duplicateGraph(nds, eds, center),
                     duplicateSelection: (center: boolean) => duplicateSelection(center),
+                    groupSelection: (nds: Node[]) => groupSelection(nds),
                     clipboardRef,
                     nodesRef,
                 }}

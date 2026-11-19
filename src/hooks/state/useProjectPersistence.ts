@@ -46,6 +46,12 @@ export function useProjectPersistence(
                 type: n.type,
                 position: n.position,
                 data: stripNodeData(n.data as Record<string, unknown>),
+                // Resized dimensions (Notes, Group) — NodeResizeControl writes these to the
+                // node's own width/height, not data, so they need carrying separately or a
+                // reload snaps back to the default size.
+                width: n.width ?? n.measured?.width,
+                height: n.height ?? n.measured?.height,
+                zIndex: n.zIndex,
             })),
             edges: edges.map((e) => ({
                 id:
@@ -62,26 +68,6 @@ export function useProjectPersistence(
         };
     }, [nodes, edges, rfInstanceRef]);
 
-    const downloadJSON = React.useCallback((obj: unknown, filename: string) => {
-        const blob = new Blob([JSON.stringify(obj, null, 2)], {
-            type: "application/json",
-        });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-    }, []);
-
-    const handleSaveClick = React.useCallback(() => {
-        const save = makeSaveObject();
-        const ts = new Date().toISOString().replace(/[:.]/g, "-");
-        downloadJSON(save, `audionodes-${ts}.json`);
-    }, [makeSaveObject, downloadJSON]);
-
     const downloadBytes = React.useCallback((bytes: Uint8Array, filename: string, mimeType: string) => {
         const blob = new Blob([bytes as BlobPart], { type: mimeType });
         const url = URL.createObjectURL(blob);
@@ -95,10 +81,10 @@ export function useProjectPersistence(
     }, []);
 
     /**
-     * Save as a self-contained `.zip`: the same project.json a plain Save produces, plus
-     * every audio asset any Sampler node references — what actually makes a project
-     * portable to a different machine/browser (see ProjectZip.ts). Plain JSON export
-     * already round-trips a Sampler's structure fine; it just can't carry the audio itself.
+     * The only save format: a self-contained `.zip` containing project.json plus every audio
+     * asset any Sampler node references — what actually makes a project portable to a
+     * different machine/browser (see ProjectZip.ts). A plain-JSON export was dropped in
+     * favour of this being the one save path, since JSON alone can't carry Sampler audio.
      */
     const handleSaveZipClick = React.useCallback(async () => {
         const save = makeSaveObject();
@@ -128,6 +114,9 @@ export function useProjectPersistence(
                     type: n.type,
                     position: n.position || { x: 0, y: 0 },
                     data: reattachHandlers(rawData),
+                    ...(typeof n.width === "number" ? { width: n.width } : {}),
+                    ...(typeof n.height === "number" ? { height: n.height } : {}),
+                    ...(typeof n.zIndex === "number" ? { zIndex: n.zIndex } : {}),
                 } as Node;
             });
 
@@ -283,7 +272,6 @@ export function useProjectPersistence(
 
     return {
         makeSaveObject,
-        handleSaveClick,
         handleSaveZipClick,
         handleLoadFromObject,
         handleLoadFile,

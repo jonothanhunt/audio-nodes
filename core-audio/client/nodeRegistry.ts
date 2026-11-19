@@ -1,4 +1,4 @@
-import { Waves, Sparkles, Speaker, Music, ToggleLeft, Hash, Type, List, Camera, Cpu, StickyNote, Divide, FoldVertical, Expand, Split, SlidersHorizontal, Zap, AudioWaveform } from "lucide-react";
+import { Waves, Sparkles, Speaker, Music, ToggleLeft, Hash, Type, List, Camera, Cpu, StickyNote, Divide, FoldVertical, Expand, Split, SlidersHorizontal, Zap, AudioWaveform, SquareDashed } from "lucide-react";
 
 export type NodeCategoryName = "Synthesis" | "Effects" | "Sequencing" | "Utility" | "Value" | "Logic";
 
@@ -9,6 +9,10 @@ export interface NodeEntry {
     tag: string;
     // Use React component type so consumers can pass standard svg props incl. style
     icon: React.ComponentType<{ className?: string; style?: React.CSSProperties }>;
+    /** Overrides the category's color for this one node's canvas appearance (border, title,
+     * icon) — used sparingly, e.g. Notes reads as an actual sticky note rather than green
+     * like the rest of Utility. */
+    accentColor?: string;
 }
 
 export interface CategoryEntry {
@@ -58,7 +62,8 @@ export const NODE_CATEGORIES: CategoryEntry[] = [
         nodes: [
             { type: "speaker", name: "Speaker", description: "Audio output", tag: "utility", icon: Speaker },
             { type: "lfo", name: "LFO", description: "Low frequency modulator (beat-synced)", tag: "utility", icon: Waves },
-            { type: "notes", name: "Note", description: "Free-form text notes on the canvas", tag: "utility", icon: StickyNote },
+            { type: "notes", name: "Note", description: "Free-form text notes on the canvas", tag: "utility", icon: StickyNote, accentColor: "#854d0e" },
+            { type: "group", name: "Group", description: "Rounded outline that drags every node inside it together", tag: "utility", icon: SquareDashed, accentColor: "#94a3b8" },
             { type: "camera-hands", name: "Hand Tracking", description: "MediaPipe hand tracking to param", tag: "utility", icon: Camera },
         ],
     },
@@ -120,7 +125,7 @@ export function getNodeMeta(type?: string): UnifiedNodeMeta {
     return {
         type: entry.def.type,
         category: entry.category.name,
-        accentColor: entry.category.color,
+        accentColor: entry.def.accentColor ?? entry.category.color,
         kind: entry.category.kind,
         displayName: entry.def.name,
         icon: entry.def.icon,

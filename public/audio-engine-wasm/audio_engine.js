@@ -349,18 +349,26 @@ export class SamplerNode {
     }
     /**
      * Append one zone. The main thread calls `clear_zones` then `add_zone` once per zone
-     * whenever the sampler's loaded sample(s) change — infrequent enough (upload, preset
-     * load) that there's no need for an incremental diff API.
+     * whenever the sampler's loaded sample(s) — or a zone's crop/loop settings — change;
+     * infrequent enough (upload, preset load, dragging a crop handle) that there's no need
+     * for an incremental diff API.
+     *
+     * `start_frac`/`end_frac` are fractions (0..1) of `pcm`'s length marking the playback
+     * region — the UI's crop handles. `loop_enabled` repeats that region for as long as the
+     * note is held instead of playing it once.
      * @param {Float32Array} pcm
      * @param {number} sample_rate
      * @param {number} root_midi
      * @param {number} low_midi
      * @param {number} high_midi
+     * @param {number} start_frac
+     * @param {number} end_frac
+     * @param {boolean} loop_enabled
      */
-    add_zone(pcm, sample_rate, root_midi, low_midi, high_midi) {
+    add_zone(pcm, sample_rate, root_midi, low_midi, high_midi, start_frac, end_frac, loop_enabled) {
         const ptr0 = passArrayF32ToWasm0(pcm, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        wasm.samplernode_add_zone(this.__wbg_ptr, ptr0, len0, sample_rate, root_midi, low_midi, high_midi);
+        wasm.samplernode_add_zone(this.__wbg_ptr, ptr0, len0, sample_rate, root_midi, low_midi, high_midi, start_frac, end_frac, loop_enabled);
     }
     all_notes_off() {
         wasm.samplernode_all_notes_off(this.__wbg_ptr);
@@ -433,12 +441,6 @@ export class SamplerNode {
      */
     set_gain(gain) {
         wasm.samplernode_set_gain(this.__wbg_ptr, gain);
-    }
-    /**
-     * @param {boolean} enabled
-     */
-    set_loop(enabled) {
-        wasm.samplernode_set_loop(this.__wbg_ptr, enabled);
     }
     /**
      * @param {number} max

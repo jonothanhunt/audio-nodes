@@ -202,11 +202,11 @@ describe('Sampler node', () => {
         expect(FakeSampler.instances[0].notesOff).toEqual([60]);
     });
 
-    it('forwards ADSR, gain, loop and filter params to the DSP instance', () => {
+    it('forwards ADSR, gain and filter params to the DSP instance', () => {
         engine.setNode('midi', { type: 'midi-input' });
         engine.setNode('smp', {
             type: 'sampler', attack: 0.01, decay: 0.2, sustain: 0.6, release: 0.3,
-            gain: 0.5, loop: true, cutoff: 3000, resonance: 0.4,
+            gain: 0.5, cutoff: 3000, resonance: 0.4,
         });
         engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
         engine.setConnections([midiEdge('midi', 'smp'), audioEdge('smp', 'spk')]);
@@ -216,11 +216,10 @@ describe('Sampler node', () => {
         const s = FakeSampler.instances[0];
         expect(s.adsr).toEqual([0.01, 0.2, 0.6, 0.3]);
         expect(s.gain).toBe(0.5);
-        expect(s.loop).toBe(true);
         expect(s.filter).toEqual([3000, 0.4]);
     });
 
-    it('loads zones via loadSamplerZones (clear_zones then add_zone per zone)', () => {
+    it('loads zones via loadSamplerZones (clear_zones then add_zone per zone), including crop/loop', () => {
         engine.setNode('smp', { type: 'sampler' });
         const zoneA = new Float32Array([0.1, 0.2, 0.3]);
         const zoneB = new Float32Array([0.4, 0.5]);
@@ -228,19 +227,25 @@ describe('Sampler node', () => {
             type: 'loadSamplerZones',
             nodeId: 'smp',
             zones: [
-                { pcm: zoneA, sampleRate: 44100, rootMidi: 60, lowMidi: 0, highMidi: 59 },
-                { pcm: zoneB, sampleRate: 48000, rootMidi: 72, lowMidi: 60, highMidi: 127 },
+                { pcm: zoneA, sampleRate: 44100, rootMidi: 60, lowMidi: 0, highMidi: 59 }, // no crop/loop given — should default
+                { pcm: zoneB, sampleRate: 48000, rootMidi: 72, lowMidi: 60, highMidi: 127, startFrac: 0.25, endFrac: 0.75, loop: true },
             ],
         });
         engine.render();
 
         const s = FakeSampler.instances[0];
         expect(s.zones).toHaveLength(2);
-        expect(s.zones[0]).toMatchObject({ sampleRate: 44100, rootMidi: 60, lowMidi: 0, highMidi: 59 });
+        expect(s.zones[0]).toMatchObject({
+            sampleRate: 44100, rootMidi: 60, lowMidi: 0, highMidi: 59,
+            startFrac: 0, endFrac: 1, loop: false,
+        });
         // Compare against the source typed array rather than double-precision literals —
         // Float32Array storage rounds 0.1/0.2/0.3 to their nearest float32 representation.
         expect(Array.from(s.zones[0].pcm)).toEqual(Array.from(zoneA));
-        expect(s.zones[1]).toMatchObject({ sampleRate: 48000, rootMidi: 72, lowMidi: 60, highMidi: 127 });
+        expect(s.zones[1]).toMatchObject({
+            sampleRate: 48000, rootMidi: 72, lowMidi: 60, highMidi: 127,
+            startFrac: 0.25, endFrac: 0.75, loop: true,
+        });
     });
 
     it('loading zones for one sampler does not touch another', () => {
@@ -744,10 +749,30 @@ describe('B6 — sequencer note emission happens in the worklet, not via a React
         const notes1 = engine.processor._sequencerStepNotes(data, 1);
         const notes2 = engine.processor._sequencerStepNotes(data, 2);
         const notes3 = engine.processor._sequencerStepNotes(data, 3);
-        expect([...notes0]).toEqual([60]); // C4
-        expect([...notes1]).toEqual([61]); // C#4
-        expect([...notes2].sort()).toEqual([60, 61]);
-        expect([...notes3]).toEqual([]);
+        expect([...notes0.sounding]).toEqual([60]); // C4
+        expect([...notes1.sounding]).toEqual([61]); // C#4
+        expect([...notes2.sounding].sort()).toEqual([60, 61]);
+        expect([...notes3.sounding]).toEqual([]);
+    });
+
+    it('a single grid cell with length > 1 sustains without retriggering', () => {
+        const data = {
+            type: 'sequencer',
+            fromNote: 'C4',
+            toNote: 'C4',
+            steps: [
+                [3], // one note, starting at step 0, lasting 3 steps
+                [0],
+                [0],
+                [0],
+            ],
+        };
+        expect(engine.processor._sequencerStepNotes(data, 0)).toEqual({ starting: new Set([60]), sounding: new Set([60]) });
+        // Steps 1 and 2 are covered by the same note — sounding, but not a fresh start.
+        expect(engine.processor._sequencerStepNotes(data, 1)).toEqual({ starting: new Set(), sounding: new Set([60]) });
+        expect(engine.processor._sequencerStepNotes(data, 2)).toEqual({ starting: new Set(), sounding: new Set([60]) });
+        // The note's length was exactly 3, so step 3 is past its end.
+        expect(engine.processor._sequencerStepNotes(data, 3)).toEqual({ starting: new Set(), sounding: new Set() });
     });
 
     it('_sequencerAdvanceToStep diffs against what was already sounding and fans out MIDI', () => {
@@ -758,7 +783,7 @@ describe('B6 — sequencer note emission happens in the worklet, not via a React
             length: 3,
             steps: [
                 [true, false, false], // step 0: C4
-                [true, true, false],  // step 1: C4 held + C#4 new
+                [true, true, false],  // step 1: C4 (a *separate* one-step note — retriggers) + C#4 new
                 [false, false, true], // step 2: C4+C#4 off, D4 new
             ],
         });
@@ -777,15 +802,46 @@ describe('B6 — sequencer note emission happens in the worklet, not via a React
 
         engine.processor._sequencerAdvanceToStep('seq', entry, 1);
         engine.render();
-        // C4 was already sounding and stays on (no redundant note-on); C#4 is new.
-        expect(FakeSynth.instances[0].notesOn).toEqual([60, 61]);
+        // Each grid cell is its own note (per the user-facing "adjacent notes play quickly,
+        // not merged" behaviour): C4's step-1 cell is a *new* one-step note, so it retriggers
+        // (note-off then note-on) even though the pitch was already sounding; C#4 is new.
+        expect(FakeSynth.instances[0].notesOff).toEqual([60]);
+        expect(FakeSynth.instances[0].notesOn).toEqual([60, 60, 61]);
         expect(entry.activeNotes).toEqual(new Set([60, 61]));
 
         engine.processor._sequencerAdvanceToStep('seq', entry, 2);
         engine.render();
-        expect(FakeSynth.instances[0].notesOff.sort()).toEqual([60, 61]);
-        expect(FakeSynth.instances[0].notesOn).toEqual([60, 61, 62]); // D4 = 62
+        expect(FakeSynth.instances[0].notesOff).toEqual([60, 60, 61]);
+        expect(FakeSynth.instances[0].notesOn).toEqual([60, 60, 61, 62]); // D4 = 62
         expect(entry.activeNotes).toEqual(new Set([62]));
+    });
+
+    it('a note whose length spans multiple steps sustains with no retrigger in between', () => {
+        engine.setNode('seq', {
+            type: 'sequencer',
+            fromNote: 'C4',
+            toNote: 'C4',
+            length: 3,
+            steps: [[3], [0], [0]], // one note, C4, spanning all 3 steps
+        });
+        engine.setNode('syn', { type: 'synth', gain: 0.5 });
+        engine.setNode('spk', { type: 'speaker', volume: 1, muted: false });
+        engine.setConnections([midiEdge('seq', 'syn'), audioEdge('syn', 'spk')]);
+        engine.render();
+
+        const entry = engine.processor._sequencers.get('seq');
+        engine.processor._sequencerAdvanceToStep('seq', entry, 0);
+        engine.render();
+        expect(FakeSynth.instances[0].notesOn).toEqual([60]);
+
+        engine.processor._sequencerAdvanceToStep('seq', entry, 1);
+        engine.render();
+        engine.processor._sequencerAdvanceToStep('seq', entry, 2);
+        engine.render();
+        // No further note-on/note-off events for the whole span — one sustained note.
+        expect(FakeSynth.instances[0].notesOn).toEqual([60]);
+        expect(FakeSynth.instances[0].notesOff).toEqual([]);
+        expect(entry.activeNotes).toEqual(new Set([60]));
     });
 
     it('posts sequencerStep for the UI on every advance, same as before', () => {

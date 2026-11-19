@@ -13,8 +13,13 @@ interface SequencerNodeData {
     toNote?: string;
     rateMultiplier?: number;
     playing?: boolean;
-    steps?: boolean[][];
-    onParameterChange: (nodeId: string, parameter: string, value: string | number | boolean | boolean[][]) => void;
+    /** `steps[col][row]`: `0` = empty, `N` = a note starts at this column and lasts `N`
+     * columns (piano-roll style — drag a note's right edge to lengthen it). Columns covered
+     * by an earlier note's length store `0`, not their own value — only the start column
+     * carries the length. Older saved projects stored plain booleans; those are read as
+     * `true` = a one-step note, `false` = empty (see `normalizeGrid`). */
+    steps?: number[][] | boolean[][];
+    onParameterChange: (nodeId: string, parameter: string, value: string | number | boolean | number[][]) => void;
     onEmitMidi?: (
         sourceId: string,
         events: Array<{ data: [number, number, number]; atFrame?: number; atTimeMs?: number }>,
@@ -127,20 +132,23 @@ export default function SequencerNode({ id, data, selected }: SequencerNodeProps
 
     // Helpers to build/normalize grids
     const makeGrid = React.useCallback(
-        (cols: number, rows: number, val = false): boolean[][] =>
+        (cols: number, rows: number, val = 0): number[][] =>
             Array.from({ length: cols }, () =>
                 Array.from({ length: rows }, () => val),
             ),
         [],
     );
 
+    // Coerces legacy boolean-grid data (`true`/`false`, saved before note lengths existed) to
+    // `1`/`0` — every previously-"on" cell becomes a one-step note, same as it sounded before.
     const normalizeGrid = React.useCallback(
-        (cols: number, rows: number, src?: boolean[][]): boolean[][] => {
-            if (!Array.isArray(src)) return makeGrid(cols, rows, false);
-            const out = makeGrid(cols, rows, false);
+        (cols: number, rows: number, src?: (number | boolean)[][]): number[][] => {
+            if (!Array.isArray(src)) return makeGrid(cols, rows, 0);
+            const out = makeGrid(cols, rows, 0);
             for (let c = 0; c < cols; c++) {
                 for (let r = 0; r < rows; r++) {
-                    out[c][r] = !!src[c]?.[r];
+                    const v = src[c]?.[r];
+                    out[c][r] = typeof v === "number" ? Math.max(0, v) : v ? 1 : 0;
                 }
             }
             return out;
@@ -148,8 +156,21 @@ export default function SequencerNode({ id, data, selected }: SequencerNodeProps
         [makeGrid],
     );
 
+    // Finds the note (if any) covering (colIdx, rowIdx) — either starting there or reached by
+    // an earlier column's length — and returns its start column, or null if the cell is empty.
+    const findNoteStart = React.useCallback(
+        (grid: number[][], colIdx: number, rowIdx: number): number | null => {
+            for (let c = colIdx; c >= 0; c--) {
+                const len = grid[c]?.[rowIdx] ?? 0;
+                if (len > 0) return c + len > colIdx ? c : null;
+            }
+            return null;
+        },
+        [],
+    );
+
     // Steps grid state initialized from data.steps if present
-    const [steps, setSteps] = React.useState<boolean[][]>(() =>
+    const [steps, setSteps] = React.useState<number[][]>(() =>
         normalizeGrid(
             lengthClamped,
             noteCount,
@@ -198,23 +219,25 @@ export default function SequencerNode({ id, data, selected }: SequencerNodeProps
         bottomMidi,
         topMidi,
     });
-    const lastMappedRef = React.useRef<boolean[][] | null>(null);
+    const lastMappedRef = React.useRef<number[][] | null>(null);
 
     React.useEffect(() => {
         setSteps((prev) => {
             const prevBottom = prevRangeRef.current.bottomMidi;
             const newCols = lengthClamped;
             const newRows = noteCount;
-            const next = makeGrid(newCols, newRows, false);
+            const next = makeGrid(newCols, newRows, 0);
             const colsToCopy = Math.min(prev.length, newCols);
             for (let c = 0; c < colsToCopy; c++) {
                 const prevCol = prev[c] || [];
                 for (let r = 0; r < prevCol.length; r++) {
-                    if (!prevCol[r]) continue;
+                    const len = prevCol[r] || 0;
+                    if (len <= 0) continue;
                     const midi = prevBottom + r; // absolute MIDI of this cell in old grid
                     const newRow = midi - bottomMidi; // map to new grid row index
                     if (newRow >= 0 && newRow < newRows) {
-                        next[c][newRow] = true;
+                        // Clamp so a note's length never claims to reach past the new width.
+                        next[c][newRow] = Math.min(len, newCols - c);
                     }
                 }
             }
@@ -240,25 +263,40 @@ export default function SequencerNode({ id, data, selected }: SequencerNodeProps
         id,
     ]);
 
+    // Click an empty cell to add a new one-step note; click any cell covered by an existing
+    // note (its start or its sustained tail) to delete that whole note — a piano-roll-style
+    // "click to place/remove," distinct from dragging a note's edge to resize it.
     const toggleStep = (stepIdx: number, noteIdx: number) => {
-        const next = (() => {
-            const draft = steps.map((col) => col.slice());
-            if (!draft[stepIdx] || draft[stepIdx].length !== noteCount) {
-                draft[stepIdx] = Array.from(
-                    { length: noteCount },
-                    (_, n) => steps[stepIdx]?.[n] ?? false,
-                );
-            }
-            draft[stepIdx][noteIdx] = !draft[stepIdx][noteIdx];
-            return draft;
-        })();
+        const next = normalizeGrid(lengthClamped, noteCount, steps);
+        const startCol = findNoteStart(next, stepIdx, noteIdx);
+        if (startCol !== null) {
+            next[startCol][noteIdx] = 0;
+        } else {
+            next[stepIdx][noteIdx] = 1;
+        }
         setSteps(next);
         // Persist after render to avoid updating parent during child render
         setTimeout(() => onParameterChange(id, "steps", next), 0);
     };
 
+    // Drag a note's right edge to lengthen/shorten it. Clamped to at least one step, and to
+    // stop short of the next note already placed on the same row (notes never overlap).
+    const resizeNote = (startCol: number, noteIdx: number, newLength: number) => {
+        const next = normalizeGrid(lengthClamped, noteCount, steps);
+        let maxLen = lengthClamped - startCol;
+        for (let c = startCol + 1; c < lengthClamped; c++) {
+            if (next[c][noteIdx] > 0) { maxLen = c - startCol; break; }
+        }
+        next[startCol][noteIdx] = Math.max(1, Math.min(newLength, maxLen));
+        setSteps(next);
+        setTimeout(() => onParameterChange(id, "steps", next), 0);
+    };
+
     const handleClearGrid = () => {
-        // Send immediate NOTE_OFF for any notes active in the current step to avoid hangs
+        // Send an immediate NOTE_OFF for every note in range to avoid hangs — harmless if a
+        // given note wasn't actually sounding, and simpler/more robust than working out which
+        // ones were mid-sustain from the grid (a note's sustain doesn't have to start at the
+        // current step under the piano-roll model).
         try {
             const emit = data.onEmitMidi as (
                 sourceId: string,
@@ -267,13 +305,9 @@ export default function SequencerNode({ id, data, selected }: SequencerNodeProps
             if (typeof emit === "function") {
                 const channel = 0;
                 const NOTE_OFF = 0x80 | channel;
-                const curr = steps[currentStep] || [];
                 const events: Array<{ data: [number, number, number] }> = [];
                 for (let noteIdx = 0; noteIdx < noteCount; noteIdx++) {
-                    if (curr[noteIdx]) {
-                        const midiNote = bottomMidi + noteIdx;
-                        events.push({ data: [NOTE_OFF, midiNote, 0] });
-                    }
+                    events.push({ data: [NOTE_OFF, bottomMidi + noteIdx, 0] });
                 }
                 if (events.length) emit(id, events);
             }
@@ -281,7 +315,7 @@ export default function SequencerNode({ id, data, selected }: SequencerNodeProps
             /* ignore */
         }
 
-        const cleared = makeGrid(lengthClamped, noteCount, false);
+        const cleared = makeGrid(lengthClamped, noteCount, 0);
         setSteps(cleared);
         setTimeout(() => onParameterChange(id, "steps", cleared), 0);
     };
@@ -298,7 +332,7 @@ export default function SequencerNode({ id, data, selected }: SequencerNodeProps
 
     // Wrapper to intercept play & rate changes for events + hint
     const handleParamChange = React.useCallback((nid: string, key: string, value: unknown) => {
-        onParameterChange(nid, key, key === 'rateMultiplier' ? Number(value) : value as (string | number | boolean | boolean[][]));
+        onParameterChange(nid, key, key === 'rateMultiplier' ? Number(value) : value as (string | number | boolean | number[][]));
         if (key === 'playing' && !playingIsConnected) {
             audioManager.setSequencerPlay(nid, !!value);
         } else if (key === 'rateMultiplier') {
@@ -317,6 +351,7 @@ export default function SequencerNode({ id, data, selected }: SequencerNodeProps
             currentStep={currentStep}
             steps={steps}
             toggleStep={toggleStep}
+            onResizeNote={resizeNote}
             onClearGrid={handleClearGrid}
         />
     );

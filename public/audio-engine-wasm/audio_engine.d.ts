@@ -75,10 +75,15 @@ export class SamplerNode {
     [Symbol.dispose](): void;
     /**
      * Append one zone. The main thread calls `clear_zones` then `add_zone` once per zone
-     * whenever the sampler's loaded sample(s) change — infrequent enough (upload, preset
-     * load) that there's no need for an incremental diff API.
+     * whenever the sampler's loaded sample(s) — or a zone's crop/loop settings — change;
+     * infrequent enough (upload, preset load, dragging a crop handle) that there's no need
+     * for an incremental diff API.
+     *
+     * `start_frac`/`end_frac` are fractions (0..1) of `pcm`'s length marking the playback
+     * region — the UI's crop handles. `loop_enabled` repeats that region for as long as the
+     * note is held instead of playing it once.
      */
-    add_zone(pcm: Float32Array, sample_rate: number, root_midi: number, low_midi: number, high_midi: number): void;
+    add_zone(pcm: Float32Array, sample_rate: number, root_midi: number, low_midi: number, high_midi: number, start_frac: number, end_frac: number, loop_enabled: boolean): void;
     all_notes_off(): void;
     /**
      * Drop every loaded zone. Also force-silences every voice: a voice holding a
@@ -96,7 +101,6 @@ export class SamplerNode {
     set_adsr(attack: number, decay: number, sustain: number, release: number): void;
     set_filter(cutoff_hz: number, resonance: number): void;
     set_gain(gain: number): void;
-    set_loop(enabled: boolean): void;
     set_max_voices(max: number): void;
     /**
      * Present so the worklet's generic MIDI-dispatch code (shared with SynthNode via
@@ -169,14 +173,13 @@ export interface InitOutput {
     readonly __wbg_samplernode_free: (a: number, b: number) => void;
     readonly samplernode_new: (a: number) => number;
     readonly samplernode_clear_zones: (a: number) => void;
-    readonly samplernode_add_zone: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+    readonly samplernode_add_zone: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
     readonly samplernode_note_on: (a: number, b: number, c: number) => void;
     readonly samplernode_note_off: (a: number, b: number) => void;
     readonly samplernode_sustain_pedal: (a: number, b: number) => void;
     readonly samplernode_all_notes_off: (a: number) => void;
     readonly samplernode_set_adsr: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly samplernode_set_gain: (a: number, b: number) => void;
-    readonly samplernode_set_loop: (a: number, b: number) => void;
     readonly samplernode_set_max_voices: (a: number, b: number) => void;
     readonly samplernode_set_filter: (a: number, b: number, c: number) => void;
     readonly samplernode_is_active: (a: number) => number;

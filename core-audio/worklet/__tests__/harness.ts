@@ -218,6 +218,9 @@ export interface FakeSamplerZone {
     rootMidi: number;
     lowMidi: number;
     highMidi: number;
+    startFrac: number;
+    endFrac: number;
+    loop: boolean;
 }
 
 /** Sampler stand-in — same note-driven shape as FakeSynth, plus zone loading. */
@@ -229,7 +232,6 @@ export class FakeSampler {
     zones: FakeSamplerZone[] = [];
     adsr: number[] | null = null;
     gain = 0.8;
-    loop = false;
     filter: [number, number] | null = null;
     processCalls = 0;
     freed = false;
@@ -254,17 +256,23 @@ export class FakeSampler {
         this.zones = [];
         this.held.clear();
     }
-    add_zone(pcm: Float32Array, sampleRate: number, rootMidi: number, lowMidi: number, highMidi: number): void {
-        this.zones.push({ pcm, sampleRate, rootMidi, lowMidi, highMidi });
+    add_zone(
+        pcm: Float32Array,
+        sampleRate: number,
+        rootMidi: number,
+        lowMidi: number,
+        highMidi: number,
+        startFrac: number,
+        endFrac: number,
+        loop: boolean,
+    ): void {
+        this.zones.push({ pcm, sampleRate, rootMidi, lowMidi, highMidi, startFrac, endFrac, loop });
     }
     set_adsr(a: number, d: number, s: number, r: number): void {
         this.adsr = [a, d, s, r];
     }
     set_gain(g: number): void {
         this.gain = g;
-    }
-    set_loop(enabled: boolean): void {
-        this.loop = enabled;
     }
     set_max_voices(_n: number): void { }
     set_filter(cutoffHz: number, resonance: number): void {

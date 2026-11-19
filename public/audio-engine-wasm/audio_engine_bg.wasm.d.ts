@@ -28,14 +28,13 @@ export const reverbnode_process: (a: number, b: number, c: number, d: number, e:
 export const __wbg_samplernode_free: (a: number, b: number) => void;
 export const samplernode_new: (a: number) => number;
 export const samplernode_clear_zones: (a: number) => void;
-export const samplernode_add_zone: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+export const samplernode_add_zone: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
 export const samplernode_note_on: (a: number, b: number, c: number) => void;
 export const samplernode_note_off: (a: number, b: number) => void;
 export const samplernode_sustain_pedal: (a: number, b: number) => void;
 export const samplernode_all_notes_off: (a: number) => void;
 export const samplernode_set_adsr: (a: number, b: number, c: number, d: number, e: number) => void;
 export const samplernode_set_gain: (a: number, b: number) => void;
-export const samplernode_set_loop: (a: number, b: number) => void;
 export const samplernode_set_max_voices: (a: number, b: number) => void;
 export const samplernode_set_filter: (a: number, b: number, c: number) => void;
 export const samplernode_is_active: (a: number) => number;

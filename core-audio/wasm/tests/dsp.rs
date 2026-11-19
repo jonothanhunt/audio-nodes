@@ -920,10 +920,10 @@ mod sampler {
     }
 
     /// One zone, root C4 (60), spanning the whole keyboard — the GarageBand
-    /// Quick-Sampler-style single-upload case.
+    /// Quick-Sampler-style single-upload case. Untrimmed, one-shot.
     fn load_full_range_zone(s: &mut SamplerNode, pcm: &[f32], sample_rate: f32, root: u8) {
         s.clear_zones();
-        s.add_zone(pcm, sample_rate, root, 0, 127);
+        s.add_zone(pcm, sample_rate, root, 0, 127, 0.0, 1.0, false);
     }
 
     #[test]
@@ -948,7 +948,7 @@ mod sampler {
     fn a_note_outside_every_zones_range_does_nothing() {
         let mut s = sampler();
         s.clear_zones();
-        s.add_zone(&constant_pcm(1.0, 1000), SR, 60, 60, 60); // only note 60 is covered
+        s.add_zone(&constant_pcm(1.0, 1000), SR, 60, 60, 60, 0.0, 1.0, false); // only note 60 is covered
         s.note_on(61, 127);
         let out = render_sampler(&mut s, 4);
         assert_eq!(peak(&out), 0.0);
@@ -994,14 +994,66 @@ mod sampler {
     fn looping_keeps_playing_well_past_the_samples_natural_length() {
         let len = 200usize;
         let mut s = sampler();
-        s.set_loop(true);
-        load_full_range_zone(&mut s, &constant_pcm(0.5, len), SR, 60);
+        s.clear_zones();
+        s.add_zone(&constant_pcm(0.5, len), SR, 60, 0, 127, 0.0, 1.0, true);
         s.note_on(60, 127);
         // Render far more samples than the source contains; a looping voice should still be
         // sounding, and a one-shot (previous test) would not be.
         let out = render_sampler(&mut s, (len * 5 / BLOCK) + 2);
         assert!(s.is_active());
         assert!(peak(&out[out.len() - 100..]) > 0.3, "expected the loop to still be audible near the end");
+    }
+
+    #[test]
+    fn cropping_the_start_skips_leading_silence() {
+        // First half silent, second half at a fixed level — cropping the start to begin
+        // exactly where the loud part starts should mean playback is audible almost
+        // immediately, not after playing through the silent lead-in first.
+        let level = 0.5f32;
+        let mut pcm = vec![0.0f32; 500];
+        pcm.extend(vec![level; 500]);
+        let mut s = sampler();
+        s.clear_zones();
+        s.add_zone(&pcm, SR, 60, 0, 127, 0.5, 1.0, false); // crop to the second (loud) half
+        s.note_on(60, 127);
+        let out = render_sampler(&mut s, 4);
+        // Once the (near-instant) attack has settled, output should already be at `level` —
+        // an uncropped zone would still be reading the silent first half at this point.
+        let mid = &out[100..300];
+        assert!(
+            mid.iter().all(|s| (s - level).abs() < 0.05),
+            "expected cropped playback to start already in the loud region"
+        );
+    }
+
+    #[test]
+    fn cropping_the_end_finishes_a_one_shot_early() {
+        let len = 1000usize;
+        let mut s = sampler();
+        s.set_adsr(0.0001, 0.0001, 1.0, 0.0001); // negligible envelope shaping
+        s.clear_zones();
+        s.add_zone(&constant_pcm(0.5, len), SR, 60, 0, 127, 0.0, 0.3, false); // crop to the first 30%
+        s.note_on(60, 127);
+        render_sampler(&mut s, (300 / BLOCK) + 5); // comfortably past the cropped end (300), well short of the full 1000
+        assert!(!s.is_active(), "one-shot should have finished at the cropped end, not the sample's full length");
+    }
+
+    #[test]
+    fn looping_only_repeats_the_cropped_region() {
+        // Loud first half, quiet second half; looping a crop of just the quiet half should
+        // never revisit the loud region, even rendered well past the sample's total length.
+        let mut pcm = vec![0.9f32; 500];
+        pcm.extend(vec![0.1f32; 500]);
+        let mut s = sampler();
+        s.clear_zones();
+        s.add_zone(&pcm, SR, 60, 0, 127, 0.5, 1.0, true);
+        s.note_on(60, 127);
+        let out = render_sampler(&mut s, (2000 / BLOCK) + 5); // far past the total 1000-sample length
+        let settled = &out[200..]; // past the initial attack
+        assert!(
+            settled.iter().all(|s| s.abs() < 0.3),
+            "looping should stay within the cropped (quiet) region and never wrap back into the loud one"
+        );
     }
 
     #[test]
@@ -1038,8 +1090,8 @@ mod sampler {
     fn multi_zone_note_on_uses_the_zone_that_covers_the_played_note() {
         let mut s = sampler();
         s.clear_zones();
-        s.add_zone(&constant_pcm(0.2, 1000), SR, 48, 0, 59); // zone 0: low half
-        s.add_zone(&constant_pcm(0.8, 1000), SR, 72, 60, 127); // zone 1: high half
+        s.add_zone(&constant_pcm(0.2, 1000), SR, 48, 0, 59, 0.0, 1.0, false); // zone 0: low half
+        s.add_zone(&constant_pcm(0.8, 1000), SR, 72, 60, 127, 0.0, 1.0, false); // zone 1: high half
 
         s.note_on(50, 127); // falls in zone 0
         let low = render_sampler(&mut s, 5);
@@ -1051,8 +1103,8 @@ mod sampler {
 
         let mut s2 = sampler();
         s2.clear_zones();
-        s2.add_zone(&constant_pcm(0.2, 1000), SR, 48, 0, 59);
-        s2.add_zone(&constant_pcm(0.8, 1000), SR, 72, 60, 127);
+        s2.add_zone(&constant_pcm(0.2, 1000), SR, 48, 0, 59, 0.0, 1.0, false);
+        s2.add_zone(&constant_pcm(0.8, 1000), SR, 72, 60, 127, 0.0, 1.0, false);
         s2.note_on(70, 127); // falls in zone 1
         let high = render_sampler(&mut s2, 5);
         assert!(
@@ -1083,7 +1135,7 @@ mod sampler {
         let mut s = sampler();
         s.set_max_voices(1);
         s.clear_zones();
-        s.add_zone(&constant_pcm(0.8, SR as usize), SR, 60, 0, 127);
+        s.add_zone(&constant_pcm(0.8, SR as usize), SR, 60, 0, 127, 0.0, 1.0, false);
         s.note_on(60, 127);
         render_sampler(&mut s, 20);
 

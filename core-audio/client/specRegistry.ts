@@ -100,3 +100,47 @@ export function getHandleRoleFromSpec(
 
     return "unknown";
 }
+
+const OPPOSITE_ROLE: Partial<Record<HandleRole, HandleRole>> = {
+    "audio-out": "audio-in",
+    "audio-in": "audio-out",
+    "midi-out": "midi-in",
+    "midi-in": "midi-out",
+    "param-out": "param-in",
+    "param-in": "param-out",
+};
+
+/** The role that would connect validly to `role`, per the pairings `isValidConnection`
+ * enforces (audio-out↔audio-in, midi-out↔midi-in, param-out↔param-in). */
+export function oppositeHandleRole(role: HandleRole): HandleRole | undefined {
+    return OPPOSITE_ROLE[role];
+}
+
+/** The first handle on `nodeType` matching `role` on the given side — `undefined` if none.
+ * `handleId` may itself be `undefined` for a node whose single output/input has no explicit
+ * id (still a valid target for `Connection.sourceHandle`/`targetHandle`, which accept null). */
+export function firstHandleForRole(
+    nodeType: string,
+    side: "input" | "output",
+    role: HandleRole,
+): { handleId: string | undefined } | null {
+    const spec = SPEC_REGISTRY[nodeType];
+    if (!spec) return null;
+    if (side === "output") {
+        const out = (spec.outputs ?? []).find((o) => o.role === role);
+        return out ? { handleId: out.id } : null;
+    }
+    const inp = (spec.inputs ?? []).find((i) => i.role === role);
+    if (inp) return { handleId: inp.id };
+    if (role === "param-in") {
+        const p = (spec.params ?? []).find((p) => (p as { handle?: boolean }).handle !== false);
+        return p ? { handleId: p.key } : null;
+    }
+    return null;
+}
+
+/** Every registered node type with at least one handle matching `role` on the given side —
+ * the candidate list for "what could receive this dangling connection." */
+export function nodeTypesWithRole(side: "input" | "output", role: HandleRole): string[] {
+    return Object.keys(SPEC_REGISTRY).filter((type) => firstHandleForRole(type, side, role) !== null);
+}

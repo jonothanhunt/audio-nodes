@@ -1,5 +1,6 @@
 "use client";
 import React from "react";
+import { RefreshCw, Trash2, Repeat, Repeat1 } from "lucide-react";
 import { NodeShell } from "@/components/editor/NodeShell";
 import { NodeSpec } from "@/components/editor/types";
 import { useAudioManager } from "@core-audio/client/AudioManagerContext";
@@ -25,18 +26,16 @@ export const spec: NodeSpec = {
         { key: "decay", kind: "number", default: 0.05, min: 0, step: 0.001, label: "Decay" },
         { key: "sustain", kind: "number", default: 1, min: 0, max: 1, step: 0.01, label: "Sustain" },
         { key: "release", kind: "number", default: 0.05, min: 0, step: 0.001, label: "Release" },
-        { key: "loop", kind: "bool", default: false, label: "Loop" },
         { key: "cutoff", kind: "number", default: 20000, min: 20, max: 20000, step: 1, label: "Cutoff", badge: "Hz" },
         { key: "resonance", kind: "number", default: 0, min: 0, max: 1, step: 0.01, label: "Resonance" },
         { key: "gain", kind: "number", default: 0.8, min: 0, max: 2, step: 0.01, label: "Gain" },
     ],
     help: {
         description:
-            "Sample playback pitched by MIDI note. Drop one audio file in and it's playable across the whole keyboard, correctly pitched — or drop several note-named files (e.g. \"C4.wav\") for a real multi-sample instrument.",
+            "Sample playback pitched by MIDI note. Drop one audio file in and it's playable across the whole keyboard, correctly pitched — or drop several note-named files (e.g. \"C4.wav\") for a real multi-sample instrument. Drag the waveform's edge handles to crop, and toggle Loop to repeat the cropped region for as long as a note is held.",
         inputs: [
             { name: "MIDI In", description: "Incoming MIDI note events." },
             { name: "Attack/Decay/Sustain/Release", description: "Amplitude envelope, applied on top of the recording." },
-            { name: "Loop", description: "Repeat the sample for as long as the note is held, instead of playing once." },
             { name: "Cutoff/Resonance", description: "Filter frequency and resonance." },
             { name: "Gain", description: "Output level." },
         ],
@@ -53,7 +52,6 @@ interface SamplerNodeData {
     sustain?: number;
     release?: number;
     gain?: number;
-    loop?: boolean;
     cutoff?: number;
     resonance?: number;
     onParameterChange: (nodeId: string, key: string, value: unknown) => void;
@@ -63,14 +61,48 @@ interface SamplerNodeProps { id: string; selected?: boolean; data: SamplerNodeDa
 
 type Status = "empty" | "loading" | "ready" | "error";
 
-// ─── Waveform thumbnail ─────────────────────────────────────────────────────
+/** Both crop handles collapsing onto (or crossing) each other would leave nothing to play —
+ * keep at least this much of the sample between them. */
+const MIN_CROP_GAP = 0.01;
 
-/** Cheap min/max-per-column peak overview — enough to recognise "yep, that's the kick" at a
- * glance, not a full waveform editor. */
-function WaveformThumbnail({ pcm }: { pcm: Float32Array }) {
+// ─── Waveform + crop editor ─────────────────────────────────────────────────
+
+/**
+ * The waveform display doubles as a trim editor: drag either edge handle to crop the
+ * playback region (dimmed = cropped out), GarageBand-Quick-Sampler style. Dragging only
+ * updates the visual position live — committing to the worklet + persisted metadata happens
+ * once on release, so scrubbing doesn't spam the audio thread with zone rebuilds.
+ */
+function WaveformCropEditor({
+    pcm,
+    startFrac,
+    endFrac,
+    onCropCommit,
+}: {
+    pcm: Float32Array;
+    startFrac: number;
+    endFrac: number;
+    onCropCommit: (startFrac: number, endFrac: number) => void;
+}) {
     const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
-    const width = 220;
-    const height = 36;
+    const containerRef = React.useRef<HTMLDivElement | null>(null);
+    const width = 320;
+    const height = 72;
+
+    const [live, setLive] = React.useState({ start: startFrac, end: endFrac });
+    const liveRef = React.useRef(live);
+    React.useEffect(() => { liveRef.current = live; }, [live]);
+    const dragModeRef = React.useRef<"start" | "end" | "move" | null>(null);
+    // Anchor for a "move" drag: the crop window's width stays fixed, both edges shift by the
+    // same delta — recorded once at drag start so the window doesn't jump to the pointer.
+    const moveAnchorRef = React.useRef<{ grabFrac: number; start: number; end: number } | null>(null);
+
+    // Follow external changes (e.g. rehydration on load) whenever nothing is actively
+    // being dragged — while dragging, our own live state is the source of truth.
+    React.useEffect(() => {
+        if (dragModeRef.current) return;
+        setLive({ start: startFrac, end: endFrac });
+    }, [startFrac, endFrac]);
 
     React.useEffect(() => {
         const canvas = canvasRef.current;
@@ -102,14 +134,121 @@ function WaveformThumbnail({ pcm }: { pcm: Float32Array }) {
         ctx.stroke();
     }, [pcm]);
 
+    const fracFromClientX = React.useCallback((clientX: number) => {
+        const rect = containerRef.current?.getBoundingClientRect();
+        if (!rect || rect.width === 0) return 0;
+        return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    }, []);
+
+    const beginDrag = React.useCallback(
+        (which: "start" | "end") => (e: React.PointerEvent) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dragModeRef.current = which;
+            (e.target as Element).setPointerCapture(e.pointerId);
+        },
+        [],
+    );
+
+    const beginMove = React.useCallback(
+        (e: React.PointerEvent) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dragModeRef.current = "move";
+            moveAnchorRef.current = { grabFrac: fracFromClientX(e.clientX), start: liveRef.current.start, end: liveRef.current.end };
+            (e.target as Element).setPointerCapture(e.pointerId);
+        },
+        [fracFromClientX],
+    );
+
+    const onPointerMove = React.useCallback(
+        (e: React.PointerEvent) => {
+            const mode = dragModeRef.current;
+            if (!mode) return;
+            const frac = fracFromClientX(e.clientX);
+            if (mode === "move") {
+                const anchor = moveAnchorRef.current;
+                if (!anchor) return;
+                const width = anchor.end - anchor.start;
+                const delta = Math.max(-anchor.start, Math.min(frac - anchor.grabFrac, 1 - anchor.end));
+                setLive({ start: anchor.start + delta, end: anchor.start + delta + width });
+                return;
+            }
+            setLive((prev) =>
+                mode === "start"
+                    ? { ...prev, start: Math.min(frac, prev.end - MIN_CROP_GAP) }
+                    : { ...prev, end: Math.max(frac, prev.start + MIN_CROP_GAP) },
+            );
+        },
+        [fracFromClientX],
+    );
+
+    const endDrag = React.useCallback(
+        (e: React.PointerEvent) => {
+            if (!dragModeRef.current) return;
+            dragModeRef.current = null;
+            moveAnchorRef.current = null;
+            try { (e.target as Element).releasePointerCapture(e.pointerId); } catch { }
+            onCropCommit(liveRef.current.start, liveRef.current.end);
+        },
+        [onCropCommit],
+    );
+
+    const startPct = live.start * 100;
+    const endPct = live.end * 100;
+
     return (
-        <canvas
-            ref={canvasRef}
-            width={width}
-            height={height}
-            className="w-full rounded bg-black/30"
+        <div
+            ref={containerRef}
+            className="nodrag nowheel relative w-full rounded bg-black/30 overflow-hidden select-none touch-none"
             style={{ height }}
-        />
+            onPointerMove={onPointerMove}
+        >
+            <canvas ref={canvasRef} width={width} height={height} className="absolute inset-0 w-full h-full" />
+
+            {/* Dimmed cropped-out regions */}
+            {startPct > 0 && (
+                <div className="absolute inset-y-0 left-0 bg-black/65" style={{ width: `${startPct}%` }} />
+            )}
+            {endPct < 100 && (
+                <div className="absolute inset-y-0 right-0 bg-black/65" style={{ width: `${100 - endPct}%` }} />
+            )}
+
+            {/* Move region: drag anywhere in the selected (undimmed) middle to shift both
+                handles together, keeping the crop width fixed — rendered before the edge
+                handles below so their own hit areas still win right at the boundary. */}
+            <div
+                className="nodrag absolute inset-y-0 cursor-grab active:cursor-grabbing"
+                style={{ left: `${startPct}%`, width: `${Math.max(0, endPct - startPct)}%` }}
+                onPointerDown={beginMove}
+                onPointerUp={endDrag}
+                title="Drag to move the whole selection"
+            />
+
+            {/* Start handle */}
+            <div
+                className="absolute inset-y-0 flex items-start justify-center w-4 -ml-2 cursor-ew-resize group"
+                style={{ left: `${startPct}%` }}
+                onPointerDown={beginDrag("start")}
+                onPointerUp={endDrag}
+                title="Drag to trim the start"
+            >
+                <div className="w-[3px] h-full bg-violet-400 group-hover:bg-violet-300 group-active:bg-violet-300" />
+                <div className="absolute top-0 w-3 h-3 rounded-sm bg-violet-400 group-hover:bg-violet-300 group-active:bg-violet-300" />
+            </div>
+
+            {/* End handle */}
+            <div
+                className="absolute inset-y-0 flex items-start justify-center w-4 -ml-2 cursor-ew-resize group"
+                style={{ left: `${endPct}%` }}
+                onPointerDown={beginDrag("end")}
+                onPointerUp={endDrag}
+                title="Drag to trim the end"
+            >
+                <div className="w-[3px] h-full bg-violet-400 group-hover:bg-violet-300 group-active:bg-violet-300" />
+                <div className="absolute top-0 w-3 h-3 rounded-sm bg-violet-400 group-hover:bg-violet-300 group-active:bg-violet-300" />
+            </div>
+        </div>
     );
 }
 
@@ -130,20 +269,25 @@ export default function SamplerNode({ id, data, selected }: SamplerNodeProps) {
     // `data.zones`'s identity and would otherwise trigger the effect again immediately).
     const lastPersistedSignatureRef = React.useRef<string | null>(null);
 
+    const toWorkletZones = (list: ResolvedZone[]) =>
+        list.map((z) => ({
+            pcm: z.pcm, sampleRate: z.sampleRate,
+            rootMidi: z.rootMidi, lowMidi: z.lowMidi, highMidi: z.highMidi,
+            startFrac: z.startFrac, endFrac: z.endFrac, loop: z.loop,
+        }));
+
+    const toMetadata = (list: ResolvedZone[]): ZoneMetadata[] =>
+        list.map((z) => ({
+            assetId: z.assetId, name: z.name,
+            rootMidi: z.rootMidi, lowMidi: z.lowMidi, highMidi: z.highMidi,
+            startFrac: z.startFrac, endFrac: z.endFrac, loop: z.loop,
+        }));
+
     const persistAndSend = React.useCallback(
         (next: ResolvedZone[]) => {
             setZones(next);
-            audioManager.loadSamplerZones(
-                id,
-                next.map((z) => ({
-                    pcm: z.pcm, sampleRate: z.sampleRate,
-                    rootMidi: z.rootMidi, lowMidi: z.lowMidi, highMidi: z.highMidi,
-                })),
-            );
-            const metadata: ZoneMetadata[] = next.map((z) => ({
-                assetId: z.assetId, name: z.name,
-                rootMidi: z.rootMidi, lowMidi: z.lowMidi, highMidi: z.highMidi,
-            }));
+            audioManager.loadSamplerZones(id, toWorkletZones(next));
+            const metadata = toMetadata(next);
             lastPersistedSignatureRef.current = JSON.stringify(metadata);
             onParameterChange(id, "zones", metadata);
             setStatus(next.length ? "ready" : "empty");
@@ -173,13 +317,7 @@ export default function SamplerNode({ id, data, selected }: SamplerNodeProps) {
                 // leaving status stuck at "loading" forever.
                 lastPersistedSignatureRef.current = signature;
                 setZones(resolved);
-                audioManager.loadSamplerZones(
-                    id,
-                    resolved.map((z) => ({
-                        pcm: z.pcm, sampleRate: z.sampleRate,
-                        rootMidi: z.rootMidi, lowMidi: z.lowMidi, highMidi: z.highMidi,
-                    })),
-                );
+                audioManager.loadSamplerZones(id, toWorkletZones(resolved));
                 setStatus("ready");
             })
             .catch((err) => {
@@ -243,6 +381,22 @@ export default function SamplerNode({ id, data, selected }: SamplerNodeProps) {
         [zones, persistAndSend],
     );
 
+    const handleCropCommit = React.useCallback(
+        (zoneIndex: number, startFrac: number, endFrac: number) => {
+            const next = zones.map((z, i) => (i === zoneIndex ? { ...z, startFrac, endFrac } : z));
+            persistAndSend(next);
+        },
+        [zones, persistAndSend],
+    );
+
+    const handleToggleLoop = React.useCallback(
+        (zoneIndex: number) => {
+            const next = zones.map((z, i) => (i === zoneIndex ? { ...z, loop: !z.loop } : z));
+            persistAndSend(next);
+        },
+        [zones, persistAndSend],
+    );
+
     const onDrop = React.useCallback(
         (e: React.DragEvent<HTMLDivElement>) => {
             e.preventDefault();
@@ -254,14 +408,14 @@ export default function SamplerNode({ id, data, selected }: SamplerNodeProps) {
     );
 
     const content = (
-        <div className="flex flex-col gap-2 min-w-[240px]">
+        <div className="flex flex-col gap-2.5 min-w-[340px]">
             {status === "empty" && (
                 <div
                     onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); setDragOver(true); }}
                     onDragLeave={() => setDragOver(false)}
                     onDrop={onDrop}
                     onClick={() => fileInputRef.current?.click()}
-                    className={`flex flex-col items-center justify-center gap-1 rounded-lg border border-dashed px-3 py-4 text-center cursor-pointer transition-colors ${dragOver ? "border-violet-400 bg-violet-500/10" : "border-gray-600 hover:border-gray-500"
+                    className={`flex flex-col items-center justify-center gap-1 rounded-lg border border-dashed px-3 py-6 text-center cursor-pointer transition-colors ${dragOver ? "border-violet-400 bg-violet-500/10" : "border-gray-600 hover:border-gray-500"
                         }`}
                 >
                     <span className="text-xs text-gray-300">Drop audio file(s), or click to browse</span>
@@ -289,20 +443,46 @@ export default function SamplerNode({ id, data, selected }: SamplerNodeProps) {
             )}
 
             {status === "ready" && (
-                <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-2.5">
                     {zones.map((z, i) => (
-                        <div key={z.assetId + i} className="flex flex-col gap-1 rounded-lg border border-gray-700 bg-black/20 px-2 py-1.5">
+                        <div key={z.assetId + i} className="flex flex-col gap-1.5 rounded-lg border border-gray-700 bg-black/20 px-2.5 py-2">
                             <div className="flex items-center justify-between gap-2">
                                 <span className="text-[11px] text-gray-200 truncate" title={z.name}>{z.name}</span>
                                 <input
                                     type="text"
                                     defaultValue={midiToNoteName(z.rootMidi)}
                                     onBlur={(e) => handleRootOverride(i, e.target.value)}
-                                    className="w-14 shrink-0 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-[10px] text-white text-center"
+                                    className="nodrag w-14 shrink-0 bg-gray-800 border border-gray-600 rounded px-1 py-0.5 text-[10px] text-white text-center"
                                     title="Root note — edit if the auto-detected pitch is wrong"
                                 />
                             </div>
-                            <WaveformThumbnail pcm={z.pcm} />
+
+                            <WaveformCropEditor
+                                pcm={z.pcm}
+                                startFrac={z.startFrac}
+                                endFrac={z.endFrac}
+                                onCropCommit={(startFrac, endFrac) => handleCropCommit(i, startFrac, endFrac)}
+                            />
+
+                            <div className="flex items-center justify-between gap-2">
+                                <button
+                                    onClick={() => handleToggleLoop(i)}
+                                    className={`nodrag flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium border transition-colors ${z.loop
+                                        ? "bg-violet-500/20 border-violet-400 text-violet-200"
+                                        : "bg-gray-800 border-gray-700 text-gray-300 hover:border-gray-500"
+                                        }`}
+                                    title={z.loop ? "Repeats for as long as the note is held — click for one-shot" : "Plays once and stops — click to repeat while held"}
+                                >
+                                    {z.loop ? <Repeat className="w-3 h-3" /> : <Repeat1 className="w-3 h-3" />}
+                                    {z.loop ? "Loop" : "One-shot"}
+                                </button>
+                                {(z.startFrac > 0 || z.endFrac < 1) && (
+                                    <span className="text-[9px] text-gray-500">
+                                        cropped to {Math.round((z.endFrac - z.startFrac) * 100)}%
+                                    </span>
+                                )}
+                            </div>
+
                             {zones.length > 1 && (
                                 <span className="text-[9px] text-gray-500">
                                     {midiToNoteName(z.lowMidi)}–{midiToNoteName(z.highMidi)}
@@ -315,15 +495,17 @@ export default function SamplerNode({ id, data, selected }: SamplerNodeProps) {
                     <div className="flex gap-2">
                         <button
                             onClick={() => fileInputRef.current?.click()}
-                            className="text-[10px] text-gray-300 hover:text-white underline"
+                            className="nodrag flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium bg-gray-800 border border-gray-700 text-gray-200 hover:border-violet-400 hover:text-white transition-colors"
+                            title="Replace the loaded audio"
                         >
-                            Replace
+                            <RefreshCw className="w-3 h-3" /> Replace audio
                         </button>
                         <button
                             onClick={handleClear}
-                            className="text-[10px] text-gray-400 hover:text-red-300 underline"
+                            className="nodrag flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium bg-gray-800 border border-gray-700 text-gray-400 hover:border-red-400 hover:text-red-300 transition-colors"
+                            title="Remove the loaded audio"
                         >
-                            Clear
+                            <Trash2 className="w-3 h-3" /> Clear
                         </button>
                     </div>
                 </div>

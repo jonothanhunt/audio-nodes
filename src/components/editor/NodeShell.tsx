@@ -17,6 +17,9 @@ interface NodeShellProps {
   onParameterChange: (id: string, key: string, value: unknown) => void;
   children?: React.ReactNode;
   childrenCenter?: boolean;
+  /** Overrides the default dark `bg-gray-900` card fill — used sparingly (e.g. Notes reads
+   * as an actual paper-yellow sticky note rather than a standard dark node card). */
+  bodyClassName?: string;
 }
 
 function NodeShellBase(props: NodeShellProps) {
@@ -62,7 +65,7 @@ function NodeShellBase(props: NodeShellProps) {
           ID: …{id.slice(-8)}
         </div>
       )}
-      <div className="relative bg-gray-900 rounded-lg p-4 shadow-lg transition-all duration-200 h-full w-full flex flex-col">
+      <div className={`relative ${props.bodyClassName ?? 'bg-gray-900'} rounded-lg p-4 shadow-lg transition-all duration-200 h-full w-full flex flex-col`}>
         <svg className="absolute inset-0 w-full h-full pointer-events-none z-10" style={{ overflow: 'visible' }}>
           <rect x="0" y="0" width="100%" height="100%" rx="8" fill="none" stroke={accent} strokeWidth={selected ? 3 : 1} vectorEffect="non-scaling-stroke" />
         </svg>
@@ -122,7 +125,7 @@ function NodeShellBase(props: NodeShellProps) {
         </div>
         {/* Full-width custom content (e.g., sequencer grid, notes textarea) */}
         {!props.childrenCenter && children && (
-          <div className="mt-1 flex-1 min-h-0">
+          <div className="mt-2 flex-1 min-h-0">
             {children}
           </div>
         )}

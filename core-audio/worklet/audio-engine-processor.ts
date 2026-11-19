@@ -113,6 +113,11 @@ interface SamplerZoneLoad {
     rootMidi: number;
     lowMidi: number;
     highMidi: number;
+    /** Crop region within `pcm`, as fractions (0..1). Defaults to the whole sample. */
+    startFrac?: number;
+    endFrac?: number;
+    /** Repeat the cropped region for as long as the note is held. Defaults to off. */
+    loop?: boolean;
 }
 
 // Cast globalThis for WASM bootstrap dynamic code evaluation
@@ -909,6 +914,9 @@ if (typeof globalThis.TextDecoder === 'undefined') {
                             Math.max(0, Math.min(127, z.rootMidi | 0)),
                             Math.max(0, Math.min(127, z.lowMidi | 0)),
                             Math.max(0, Math.min(127, z.highMidi | 0)),
+                            typeof z.startFrac === 'number' ? z.startFrac : 0,
+                            typeof z.endFrac === 'number' ? z.endFrac : 1,
+                            Boolean(z.loop),
                         );
                     }
                 } catch (err) {
@@ -1673,23 +1681,59 @@ if (typeof globalThis.TextDecoder === 'undefined') {
     }
 
     /**
-     * The set of MIDI notes active at one step of a sequencer's grid.
-     *
-     * `data.steps` is `steps[column][row]`, row 0 = the bottom of the note range — the same
-     * layout SequencerNode.tsx builds and persists. This is the worklet-side mirror of the
-     * "Emit MIDI on step change" effect that used to live there.
+     * A grid cell's note length in steps: `0` means empty, `N` means a note starts at this
+     * column and lasts `N` columns. Coerces old boolean-grid data (`true`/`false`) to `1`/`0`
+     * so projects saved before piano-roll-style note lengths existed still play back
+     * identically — every previously-"on" cell was, and still is, a one-step note.
      */
-    _sequencerStepNotes(data: NodeData, stepIndex: number): Set<number> {
-        const notes = new Set<number>();
+    _sequencerStepValue(steps: unknown, col: number, row: number): number {
+        if (!Array.isArray(steps)) return 0;
+        const column = steps[col];
+        if (!Array.isArray(column)) return 0;
+        const v = column[row];
+        if (typeof v === "number") return v > 0 ? v : 0;
+        return v ? 1 : 0;
+    }
+
+    /**
+     * The MIDI notes sounding at one step of a sequencer's grid, split into `starting` (a
+     * note's grid cell explicitly begins at this exact column) and `sounding` (everything
+     * audible here, `starting` plus notes still within an earlier column's length).
+     *
+     * The distinction matters for retriggering: two independently-placed one-step notes on
+     * the same row, back to back, must still produce two separate hits (note-off then
+     * note-on at the boundary) rather than silently merging into one sustained note just
+     * because they happen to be pitch-adjacent in time — only a single grid cell whose own
+     * length spans multiple columns is a genuine sustained note. `_sequencerAdvanceToStep`
+     * uses `starting` to force that retrigger even when the pitch was already sounding.
+     */
+    _sequencerStepNotes(data: NodeData, stepIndex: number): { starting: Set<number>; sounding: Set<number> } {
+        const starting = new Set<number>();
+        const sounding = new Set<number>();
         const steps = data.steps;
-        if (!Array.isArray(steps)) return notes;
+        if (!Array.isArray(steps)) return { starting, sounding };
         const column = steps[stepIndex];
-        if (!Array.isArray(column)) return notes;
+        const firstColumn = steps[0];
+        const rowCount = Array.isArray(column) ? column.length : (Array.isArray(firstColumn) ? firstColumn.length : 0);
         const { bottomMidi } = this._sequencerNoteRange(data);
-        for (let row = 0; row < column.length; row++) {
-            if (column[row]) notes.add(bottomMidi + row);
+
+        for (let row = 0; row < rowCount; row++) {
+            const here = this._sequencerStepValue(steps, stepIndex, row);
+            if (here > 0) {
+                starting.add(bottomMidi + row);
+                sounding.add(bottomMidi + row);
+                continue;
+            }
+            // Not a start here — check whether an earlier column's note reaches this far.
+            for (let c = stepIndex - 1; c >= 0; c--) {
+                const len = this._sequencerStepValue(steps, c, row);
+                if (len > 0) {
+                    if (c + len > stepIndex) sounding.add(bottomMidi + row);
+                    break; // nearest earlier start settles it either way
+                }
+            }
         }
-        return notes;
+        return { starting, sounding };
     }
 
     /**
@@ -1706,15 +1750,20 @@ if (typeof globalThis.TextDecoder === 'undefined') {
     _sequencerAdvanceToStep(nodeId: string, entry: SequencerEntry, stepIndex: number, atFrame?: number): void {
         entry.stepIndex = stepIndex;
         const data = this._nodes.get(nodeId);
-        const newSet = data ? this._sequencerStepNotes(data, stepIndex) : new Set<number>();
+        const { starting, sounding } = data
+            ? this._sequencerStepNotes(data, stepIndex)
+            : { starting: new Set<number>(), sounding: new Set<number>() };
 
+        // A note that explicitly starts at this column always gets its own note-on — even if
+        // the same pitch was already sounding from a separate, earlier note (two adjacent
+        // one-step notes retrigger; only a single cell's own length produces real sustain).
         const offs: MidiEvent[] = [];
-        for (const n of entry.activeNotes) if (!newSet.has(n)) offs.push({ data: [0x80, n & 0x7f, 0], atFrame });
+        for (const n of entry.activeNotes) if (!sounding.has(n) || starting.has(n)) offs.push({ data: [0x80, n & 0x7f, 0], atFrame });
         const ons: MidiEvent[] = [];
-        for (const n of newSet) if (!entry.activeNotes.has(n)) ons.push({ data: [0x90, n & 0x7f, 100], atFrame });
+        for (const n of sounding) if (!entry.activeNotes.has(n) || starting.has(n)) ons.push({ data: [0x90, n & 0x7f, 100], atFrame });
         if (offs.length) this._broadcastSequencerMIDI(nodeId, offs);
         if (ons.length) this._broadcastSequencerMIDI(nodeId, ons);
-        entry.activeNotes = newSet;
+        entry.activeNotes = sounding;
 
         try { this.port.postMessage({ type: 'sequencerStep', nodeId, stepIndex }); } catch { }
     }
@@ -2430,7 +2479,6 @@ if (typeof globalThis.TextDecoder === 'undefined') {
                 );
             }
             if (typeof modded.gain === 'number') sampler.set_gain?.(modded.gain);
-            if (typeof modded.loop === 'boolean') sampler.set_loop?.(modded.loop);
             if (typeof modded.cutoff === 'number' || typeof modded.resonance === 'number') {
                 sampler.set_filter?.(
                     typeof modded.cutoff === 'number' ? modded.cutoff : 20000,

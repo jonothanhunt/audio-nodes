@@ -89,11 +89,23 @@ interface WasmLfoNodeConstructor {
 interface WasmSamplerNode extends WasmNoteInstrument {
     /** Drops every loaded zone and force-silences all voices. */
     clear_zones(): void;
-    /** Appends one zone. Call clear_zones() first when replacing the full set. */
-    add_zone(pcm: Float32Array, sampleRate: number, rootMidi: number, lowMidi: number, highMidi: number): void;
+    /**
+     * Appends one zone. Call clear_zones() first when replacing the full set.
+     * `startFrac`/`endFrac` (0..1) crop the playback region within `pcm`; `loopEnabled`
+     * repeats that region for as long as the note is held instead of playing it once.
+     */
+    add_zone(
+        pcm: Float32Array,
+        sampleRate: number,
+        rootMidi: number,
+        lowMidi: number,
+        highMidi: number,
+        startFrac: number,
+        endFrac: number,
+        loopEnabled: boolean,
+    ): void;
     set_adsr(attack: number, decay: number, sustain: number, release: number): void;
     set_gain(gain: number): void;
-    set_loop(enabled: boolean): void;
     set_max_voices(max: number): void;
     set_filter?(cutoffHz: number, resonance: number): void;
 }

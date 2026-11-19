@@ -21,6 +21,12 @@ export interface ResolvedZone {
     /** How the root note was determined — surfaced so the UI can show e.g. "detected" vs
      * "from filename" vs "default", and let the user know a guess might need correcting. */
     rootSource: "filename" | "detected" | "default";
+    /** Crop region within `pcm`, as fractions (0..1) — the waveform editor's drag handles.
+     * Defaults to the whole sample. */
+    startFrac: number;
+    endFrac: number;
+    /** Repeat the cropped region for as long as the note is held, instead of playing once. */
+    loop: boolean;
 }
 
 const DEFAULT_ROOT_MIDI = 60; // C4 — used when neither the filename nor pitch detection yields a note
@@ -102,6 +108,7 @@ export async function buildZoneFromUrl(
     return {
         assetId, name, pcm, sampleRate,
         rootMidi, lowMidi: 0, highMidi: 127, rootSource: "filename",
+        startFrac: 0, endFrac: 1, loop: false,
     };
 }
 
@@ -111,6 +118,12 @@ export interface ZoneMetadata {
     rootMidi: number;
     lowMidi: number;
     highMidi: number;
+    /** Crop region within the asset's decoded PCM, as fractions (0..1). Optional for
+     * backward compatibility with metadata saved before crop support existed — absent means
+     * "the whole sample" (see the defaulting in rehydrateZones/persistAndSend callers). */
+    startFrac?: number;
+    endFrac?: number;
+    loop?: boolean;
 }
 
 /**
@@ -134,6 +147,9 @@ export async function rehydrateZones(metadata: ZoneMetadata[]): Promise<Resolved
                 assetId: m.assetId, name: m.name, pcm, sampleRate,
                 rootMidi: m.rootMidi, lowMidi: m.lowMidi, highMidi: m.highMidi,
                 rootSource: "filename" as const, // already-resolved metadata, not a fresh guess
+                startFrac: typeof m.startFrac === "number" ? m.startFrac : 0,
+                endFrac: typeof m.endFrac === "number" ? m.endFrac : 1,
+                loop: m.loop ?? false,
             };
         }),
     );
@@ -167,6 +183,7 @@ export async function buildZonesFromFiles(files: File[]): Promise<ResolvedZone[]
         return [{
             assetId: d.assetId, name: d.name, pcm: d.pcm, sampleRate: d.sampleRate,
             rootMidi: d.root, lowMidi: 0, highMidi: 127, rootSource: d.rootSource,
+            startFrac: 0, endFrac: 1, loop: false,
         }];
     }
 
@@ -183,6 +200,7 @@ export async function buildZonesFromFiles(files: File[]): Promise<ResolvedZone[]
         return {
             assetId: d.assetId, name: d.name, pcm: d.pcm, sampleRate: d.sampleRate,
             rootMidi: d.root, lowMidi, highMidi, rootSource: d.rootSource,
+            startFrac: 0, endFrac: 1, loop: false,
         };
     });
 }

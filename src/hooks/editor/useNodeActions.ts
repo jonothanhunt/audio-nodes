@@ -1,6 +1,8 @@
 "use client";
 import { useCallback, useRef } from "react";
 import { Node, Edge, ReactFlowInstance } from "@xyflow/react";
+import { oppositeHandleRole, firstHandleForRole } from "@core-audio/client/specRegistry";
+import type { HandleRole } from "@core-audio/client/handles";
 
 type SendMidi = (
     sourceId: string,
@@ -75,26 +77,67 @@ export function useNodeActions({
     );
 
     const onAddNode = useCallback(
-        (type: string) => {
+        (
+            type: string,
+            options?: {
+                /** Defaults to the current viewport center — used to drop the node exactly
+                 * where a dangling connection (or a canvas click) was released instead. */
+                position?: { x: number; y: number };
+                /** Auto-wires an edge to the new node — the dangling end of a connection the
+                 * user dragged out and released on empty canvas. `role` is *that* end's role
+                 * (e.g. "audio-out" if they dragged from an output); the new node's own
+                 * matching handle (the opposite role) is resolved from its spec. */
+                connect?: { nodeId: string; handleId: string | undefined; role: HandleRole };
+            },
+        ) => {
             if (type === "camera-hands" && nodesRef.current.some(n => n.type === "camera-hands")) {
                 alert("Only one Camera Hands node can be added to the project to conserve resources.");
                 return;
             }
-            const pos = getViewportCenter(rfInstanceRef);
+            const pos = options?.position ?? getViewportCenter(rfInstanceRef);
+            // A Group starts life much bigger than any other node's default footprint, and
+            // (unlike every other node type) is meant to sit *behind* whatever's already on
+            // the canvas rather than appear at the viewport's nominal top-left drop point.
+            const isGroup = type === "group";
+            const groupSize = { width: 360, height: 260 };
+            const newNodeId = generateNodeId();
             const newNode: Node = {
-                id: generateNodeId(),
+                id: newNodeId,
                 type,
-                position: pos,
+                position: isGroup
+                    ? { x: pos.x - groupSize.width / 2, y: pos.y - groupSize.height / 2 }
+                    : pos,
                 data: (() => {
                     const base: Record<string, unknown> = { onParameterChange: handleParameterChange };
                     if (["sequencer", "arpeggiator", "midi-input"].includes(type)) base.onEmitMidi = handleEmitMidi;
                     return base;
                 })(),
                 selected: true,
+                ...(isGroup ? { ...groupSize, zIndex: -1 } : {}),
             };
-            setNodes(nds => [...nds.map(n => ({ ...n, selected: false })), newNode]);
+            // zIndex alone isn't reliably enough to keep the Group painted behind everything
+            // else — placing it first in the array (React Flow otherwise paints later array
+            // entries on top) is what actually guarantees it. Every other node type keeps
+            // appending to the end, same as before.
+            setNodes(nds => {
+                const deselected = nds.map(n => ({ ...n, selected: false }));
+                return isGroup ? [newNode, ...deselected] : [...deselected, newNode];
+            });
+
+            if (options?.connect) {
+                const { nodeId, handleId, role } = options.connect;
+                const wantRole = oppositeHandleRole(role);
+                const danglingIsSource = role.endsWith("-out");
+                const match = wantRole ? firstHandleForRole(type, danglingIsSource ? "input" : "output", wantRole) : null;
+                if (match) {
+                    const newEdge: Edge = danglingIsSource
+                        ? { id: `${nodeId}-${newNodeId}-${handleId ?? ""}-${match.handleId ?? ""}`, source: nodeId, sourceHandle: handleId, target: newNodeId, targetHandle: match.handleId }
+                        : { id: `${newNodeId}-${nodeId}-${match.handleId ?? ""}-${handleId ?? ""}`, source: newNodeId, sourceHandle: match.handleId, target: nodeId, targetHandle: handleId };
+                    setEdges(eds => [...eds, newEdge]);
+                }
+            }
         },
-        [generateNodeId, setNodes, handleParameterChange, handleEmitMidi, rfInstanceRef],
+        [generateNodeId, setNodes, setEdges, handleParameterChange, handleEmitMidi, rfInstanceRef],
     );
 
     const getSelectedGraph = useCallback(() => {
@@ -156,12 +199,47 @@ export function useNodeActions({
         [getSelectedGraph, duplicateGraph],
     );
 
+    // Wraps a set of existing nodes in a new Group sized to their combined bounding box — the
+    // "Group selection" quick action on the right-click context menu. No parentId/extent is
+    // set on the member nodes (see the drag-follow comment in AudioNodesEditor.tsx); the new
+    // Group just happens to be positioned so they already read as "inside" it.
+    const groupSelection = useCallback(
+        (selectedNodes: Node[]) => {
+            if (selectedNodes.length === 0) return;
+            const PADDING = 48; // also covers the label tab overlapping the top edge
+            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+            for (const n of selectedNodes) {
+                const w = n.width ?? n.measured?.width ?? 200;
+                const h = n.height ?? n.measured?.height ?? 100;
+                minX = Math.min(minX, n.position.x);
+                minY = Math.min(minY, n.position.y);
+                maxX = Math.max(maxX, n.position.x + w);
+                maxY = Math.max(maxY, n.position.y + h);
+            }
+            const newNode: Node = {
+                id: generateNodeId(),
+                type: "group",
+                position: { x: minX - PADDING, y: minY - PADDING },
+                width: maxX - minX + PADDING * 2,
+                height: maxY - minY + PADDING * 2,
+                data: { onParameterChange: handleParameterChange },
+                selected: false,
+                zIndex: -1,
+            };
+            // See onAddNode's comment — array order, not zIndex, is what actually keeps a
+            // Group painted behind the nodes it's wrapping.
+            setNodes(nds => [newNode, ...nds]);
+        },
+        [generateNodeId, setNodes, handleParameterChange],
+    );
+
     return {
         handleEmitMidiCb,
         onAddNode,
         getSelectedGraph,
         duplicateGraph,
         duplicateSelection,
+        groupSelection,
         clipboardRef,
         syncRefs,
         nodesRef,

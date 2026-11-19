@@ -1,5 +1,6 @@
 import { NodeResizeControl, useReactFlow } from '@xyflow/react';
 import { NodeShell } from "@/components/editor/NodeShell";
+import { ResizeCornerHandle } from "@/components/editor/ResizeCornerHandle";
 import { NodeSpec } from "@/components/editor/types";
 import { getNodeMeta } from "@core-audio/client/nodeRegistry";
 
@@ -24,29 +25,6 @@ export const spec: NodeSpec = {
     inputs: [],
     outputs: [],
 };
-
-const ResizerHandle = ({ color }: { color: string }) => (
-    <div className="notes-resizer-handle pointer-events-none">
-        <svg
-            width="20"
-            height="20"
-            viewBox="0 0 20 20"
-            fill="none"
-            xmlns="http://www.w3.org/2000/svg"
-            className="w-full h-full"
-        >
-            <path
-                d="M18 10 A 8 8 0 0 1 10 18"
-                stroke={color}
-                strokeWidth="3"
-                strokeLinecap="round"
-            />
-        </svg>
-    </div>
-);
-
-
-
 
 export default function NotesNode({ id, data, selected }: NotesNodeProps) {
     const { onParameterChange, text = "" } = data;
@@ -81,7 +59,7 @@ export default function NotesNode({ id, data, selected }: NotesNodeProps) {
                         right: '0',
                     }}
                 >
-                    <ResizerHandle color={accentColor} />
+                    <ResizeCornerHandle color={accentColor} />
                 </NodeResizeControl>
             )}
             <NodeShell
@@ -90,6 +68,7 @@ export default function NotesNode({ id, data, selected }: NotesNodeProps) {
                 spec={spec}
                 selected={selected}
                 onParameterChange={onParameterChange}
+                bodyClassName="bg-yellow-200"
             >
                 <div className="flex-1 flex flex-col min-h-0 h-full justify-start items-stretch">
                     <textarea
@@ -97,7 +76,7 @@ export default function NotesNode({ id, data, selected }: NotesNodeProps) {
                         onChange={(e) => onParameterChange(id, 'text', e.target.value)}
                         onFocus={handleFocus}
                         placeholder="Write your note here..."
-                        className="nodrag nowheel w-full h-full min-h-[100px] bg-transparent text-gray-200 resize-none focus:outline-none text-2xl font-normal leading-relaxed p-0 border-none scrollbar-thin scrollbar-thumb-gray-700 tracking-wide flex-1"
+                        className="nodrag nowheel w-full h-full min-h-[100px] bg-transparent text-yellow-950 placeholder-yellow-800/50 resize-none focus:outline-none text-2xl font-normal leading-relaxed p-0 border-none scrollbar-thin scrollbar-thumb-yellow-700/40 tracking-wide flex-1"
                         style={{
                             fontFamily: 'inherit',
                             background: 'transparent',

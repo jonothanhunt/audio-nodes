@@ -18,6 +18,13 @@ struct SampleZone {
     root_midi: u8,
     low_midi: u8,
     high_midi: u8,
+    /// Playback region within `pcm`, in source frames — `start_frame` is where a fresh
+    /// trigger starts reading, `end_frame` (exclusive) is where a one-shot ends or a loop
+    /// wraps back to `start_frame`. Lets the UI's crop handles trim silence/noise off either
+    /// end without needing a whole separate "trimmed copy" of the audio.
+    start_frame: usize,
+    end_frame: usize,
+    loop_enabled: bool,
 }
 
 impl SampleZone {
@@ -91,7 +98,7 @@ impl Voice {
         self.key_down = true;
         self.gate = true;
         self.zone_index = zone_index;
-        self.playhead = 0.0;
+        self.playhead = zone.start_frame as f64;
         let semitone_ratio = 2f32.powf((note as f32 - zone.root_midi as f32) / 12.0);
         self.playback_rate = (semitone_ratio * (zone.sample_rate / engine_sample_rate)) as f64;
         self.env = 0.0;
@@ -108,7 +115,6 @@ pub struct SamplerNode {
     decay: f32,
     sustain: f32,
     release: f32,
-    loop_enabled: bool,
     max_voices: usize,
     voices: Vec<Voice>,
     steal_step: f32,
@@ -131,7 +137,6 @@ impl SamplerNode {
             decay: 0.05,
             sustain: 1.0,
             release: 0.05,
-            loop_enabled: false,
             max_voices,
             voices: vec![Voice::new(); max_voices],
             steal_step: 1.0 / (STEAL_FADE_SEC * sample_rate).max(1.0),
@@ -158,16 +163,45 @@ impl SamplerNode {
     }
 
     /// Append one zone. The main thread calls `clear_zones` then `add_zone` once per zone
-    /// whenever the sampler's loaded sample(s) change — infrequent enough (upload, preset
-    /// load) that there's no need for an incremental diff API.
+    /// whenever the sampler's loaded sample(s) — or a zone's crop/loop settings — change;
+    /// infrequent enough (upload, preset load, dragging a crop handle) that there's no need
+    /// for an incremental diff API.
+    ///
+    /// `start_frac`/`end_frac` are fractions (0..1) of `pcm`'s length marking the playback
+    /// region — the UI's crop handles. `loop_enabled` repeats that region for as long as the
+    /// note is held instead of playing it once.
     #[wasm_bindgen]
-    pub fn add_zone(&mut self, pcm: &[f32], sample_rate: f32, root_midi: u8, low_midi: u8, high_midi: u8) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_zone(
+        &mut self,
+        pcm: &[f32],
+        sample_rate: f32,
+        root_midi: u8,
+        low_midi: u8,
+        high_midi: u8,
+        start_frac: f32,
+        end_frac: f32,
+        loop_enabled: bool,
+    ) {
+        let len = pcm.len();
+        let start_frame = ((start_frac.clamp(0.0, 1.0) as f64) * len as f64) as usize;
+        let end_frame = ((end_frac.clamp(0.0, 1.0) as f64) * len as f64) as usize;
+        // Guard against an inverted or zero-width region (e.g. both handles dragged onto the
+        // same sample) collapsing playback to nothing — fall back to the whole sample.
+        let (start_frame, end_frame) = if end_frame > start_frame {
+            (start_frame, end_frame)
+        } else {
+            (0, len)
+        };
         self.zones.push(SampleZone {
             pcm: pcm.to_vec(),
             sample_rate: sample_rate.max(1.0),
             root_midi,
             low_midi: low_midi.min(high_midi),
             high_midi: high_midi.max(low_midi),
+            start_frame,
+            end_frame,
+            loop_enabled,
         });
     }
 
@@ -251,11 +285,6 @@ impl SamplerNode {
     }
 
     #[wasm_bindgen]
-    pub fn set_loop(&mut self, enabled: bool) {
-        self.loop_enabled = enabled;
-    }
-
-    #[wasm_bindgen]
     pub fn set_max_voices(&mut self, max: u32) {
         let max = max.clamp(1, 32) as usize;
         if max == self.max_voices {
@@ -326,14 +355,17 @@ impl SamplerNode {
                 let raw = read_interpolated(&zone.pcm, v.playhead);
                 acc += raw * v.env * v.velocity;
 
-                // Advance the read head for next sample; detect end-of-sample here so an
-                // exhausted one-shot's voice is reclaimed rather than silently sitting on
-                // whatever gate/sustain state it was in when the audio ran out — you can't
-                // sustain audio that isn't there.
+                // Advance the read head for next sample; detect end-of-region here (the
+                // zone's cropped `[start_frame, end_frame)`, not necessarily the whole
+                // sample) so an exhausted one-shot's voice is reclaimed rather than silently
+                // sitting on whatever gate/sustain state it was in when the audio ran out —
+                // you can't sustain audio that isn't there.
                 v.playhead += v.playback_rate;
-                if v.playhead >= zone.pcm.len() as f64 {
-                    if self.loop_enabled && !zone.pcm.is_empty() {
-                        v.playhead %= zone.pcm.len() as f64;
+                if v.playhead >= zone.end_frame as f64 {
+                    let region_len = (zone.end_frame - zone.start_frame) as f64;
+                    if zone.loop_enabled && region_len > 0.0 {
+                        let overshoot = (v.playhead - zone.start_frame as f64) % region_len;
+                        v.playhead = zone.start_frame as f64 + overshoot;
                     } else {
                         v.stage = Stage::Idle;
                         v.env = 0.0;
